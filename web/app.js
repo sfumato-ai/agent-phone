@@ -3,7 +3,7 @@ import { createInputController, HARDWARE_KEYCODES } from "./input.js";
 
 const state = {
   owner: "",
-  route: { view: "wall", serial: null },
+  view: { mode: "wall", serial: null },
   phones: new Map(),
   decoders: new Map(),
   videoStates: new Map(),
@@ -131,8 +131,8 @@ const input = createInputController({
 function ensureDecoder(serial) {
   let dec = state.decoders.get(serial);
   if (!dec) {
-    dec = new PhoneDecoder(serial, (info) => {
-      if (state.route.view === "focus" && state.route.serial === serial && info.width > 0 && info.height > 0) {
+    dec = new PhoneDecoder(serial, (_serial, info) => {
+      if (state.view.mode === "focus" && state.view.serial === serial && info.width > 0 && info.height > 0) {
         dom.bezelScreen.style.aspectRatio = `${info.width} / ${info.height}`;
       }
       if (info.hasFrame) {
@@ -149,8 +149,8 @@ function ensureDecoder(serial) {
 function syncWatches() {
   if (!state.wsConnected) return;
   const desired = new Set();
-  if (state.route.view === "focus" && state.route.serial) {
-    const phone = state.phones.get(state.route.serial);
+  if (state.view.mode === "focus" && state.view.serial) {
+    const phone = state.phones.get(state.view.serial);
     if (phone?.state === "device") desired.add(phone.serial);
   } else {
     for (const phone of state.phones.values()) {
@@ -182,7 +182,7 @@ function renderOverlays(serial) {
     card.overlayTitle.textContent = vs.phase === "error" ? "Stream error" : "Connecting";
     card.overlayDetail.textContent = vs.message ?? "";
   }
-  if (state.route.view === "focus" && state.route.serial === serial) {
+  if (state.view.mode === "focus" && state.view.serial === serial) {
     dom.focusOverlay.hidden = vs.phase === "streaming";
     dom.focusOverlayTitle.textContent = vs.phase === "error" ? "Stream error" : "Connecting";
     dom.focusOverlayDetail.textContent = vs.message ?? "";
@@ -247,7 +247,7 @@ function renderWall() {
 }
 
 function renderFocus() {
-  const serial = state.route.serial;
+  const serial = state.view.serial;
   const phone = serial ? state.phones.get(serial) : null;
   dom.switcher.innerHTML = "";
   for (const p of state.phones.values()) {
@@ -302,9 +302,9 @@ function renderFocus() {
 }
 
 async function refreshHistory() {
-  if (state.route.view !== "focus" || !state.route.serial) return;
+  if (state.view.mode !== "focus" || !state.view.serial) return;
   try {
-    const res = await fetch(`/api/phones/${encodeURIComponent(state.route.serial)}/history`);
+    const res = await fetch(`/api/phones/${encodeURIComponent(state.view.serial)}/history`);
     if (!res.ok) return;
     const data = await res.json();
     const events = Array.isArray(data.events) ? data.events.slice(0, 30) : [];
@@ -329,14 +329,14 @@ async function refreshHistory() {
 function renderRoute() {
   const match = /^#phone\/(.+)$/.exec(location.hash);
   if (match) {
-    state.route = { view: "focus", serial: decodeURIComponent(match[1]) };
+    state.view = { mode: "focus", serial: decodeURIComponent(match[1]) };
   } else {
-    state.route = { view: "wall", serial: null };
+    state.view = { mode: "wall", serial: null };
     input.flush();
   }
-  dom.wallView.hidden = state.route.view !== "wall";
-  dom.focusView.hidden = state.route.view !== "focus";
-  if (state.route.view === "wall") renderWall();
+  dom.wallView.hidden = state.view.mode !== "wall";
+  dom.focusView.hidden = state.view.mode !== "focus";
+  if (state.view.mode === "wall") renderWall();
   else {
     renderFocus();
     void refreshHistory();
@@ -389,7 +389,7 @@ function connectWs() {
       for (const p of msg.phones ?? []) state.phones.set(p.serial, p);
       const c = msg.counts ?? { active: 0, busy: 0 };
       dom.summaryCounts.textContent = `${c.active} ready · ${c.busy} busy`;
-      if (state.route.view === "wall") renderWall();
+      if (state.view.mode === "wall") renderWall();
       else renderFocus();
       syncWatches();
     } else if (msg.type === "video.meta") {
@@ -399,7 +399,7 @@ function connectWs() {
         width: msg.width,
         height: msg.height,
       });
-      if (state.route.view === "focus" && state.route.serial === msg.serial && msg.width && msg.height) {
+      if (state.view.mode === "focus" && state.view.serial === msg.serial && msg.width && msg.height) {
         dom.bezelScreen.style.aspectRatio = `${msg.width} / ${msg.height}`;
       }
       renderOverlays(msg.serial);
@@ -429,17 +429,17 @@ dom.backBtn.addEventListener("click", () => {
   location.hash = "";
 });
 dom.takeBtn.addEventListener("click", () => {
-  if (state.route.serial) void takeLease(state.route.serial);
+  if (state.view.serial) void takeLease(state.view.serial);
 });
 dom.releaseBtn.addEventListener("click", () => {
-  if (state.route.serial) void releaseLease(state.route.serial);
+  if (state.view.serial) void releaseLease(state.view.serial);
 });
 for (const btn of dom.hwBar.querySelectorAll(".hw-btn")) {
   btn.addEventListener("click", () => {
     const code = HARDWARE_KEYCODES[btn.dataset.hwKey];
-    if (!state.route.serial || code === undefined) return;
-    sendWs({ type: "key", serial: state.route.serial, action: "down", keycode: code, meta: 0 });
-    sendWs({ type: "key", serial: state.route.serial, action: "up", keycode: code, meta: 0 });
+    if (!state.view.serial || code === undefined) return;
+    sendWs({ type: "key", serial: state.view.serial, action: "down", keycode: code, meta: 0 });
+    sendWs({ type: "key", serial: state.view.serial, action: "up", keycode: code, meta: 0 });
   });
 }
 

@@ -185,6 +185,17 @@ test("watch server serves static assets, phone inventory, lease API, video strea
   ws.send(JSON.stringify({ type: "watch", serial: SERIAL }));
   await waitFor(() => jsons.some((m) => m.type === "video.meta") && binaries.length >= 1);
 
+  // Verify the binary frame matches web/decoder.js wire format: [1B len][serial][12B scrcpy header][payload].
+  const pkt = new Uint8Array(binaries[0]!);
+  const pktView = new DataView(binaries[0]!);
+  const serialLen = pkt[0]!;
+  expect(new TextDecoder().decode(pkt.subarray(1, 1 + serialLen))).toBe(SERIAL);
+  expect((pktView.getBigUint64(1 + serialLen, false) & PACKET_FLAG_CONFIG) !== 0n).toBe(true);
+  const payloadSize = pktView.getUint32(1 + serialLen + 8, false);
+  expect(Buffer.from(pkt.subarray(1 + serialLen + 12, 1 + serialLen + 12 + payloadSize))).toEqual(
+    configPayload,
+  );
+
   ws.send(
     JSON.stringify({
       type: "touch",

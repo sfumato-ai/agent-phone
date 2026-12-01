@@ -57,20 +57,13 @@ function frameVideoPacket(
   serial: string,
   header: Uint8Array,
   payload: Uint8Array,
-  config: boolean,
-  keyframe: boolean,
 ): Uint8Array {
   const serialBytes = textEncoder.encode(serial);
-  const out = new Uint8Array(2 + serialBytes.length + 1 + 8 + payload.length);
-  const view = new DataView(out.buffer);
-  view.setUint16(0, serialBytes.length, false);
-  out.set(serialBytes, 2);
-  let flags = 0;
-  if (config) flags |= 1;
-  if (keyframe) flags |= 2;
-  out[2 + serialBytes.length] = flags;
-  out.set(header.subarray(0, 8), 3 + serialBytes.length);
-  out.set(payload, 11 + serialBytes.length);
+  const out = new Uint8Array(1 + serialBytes.length + header.length + payload.length);
+  out[0] = serialBytes.length;
+  out.set(serialBytes, 1);
+  out.set(header, 1 + serialBytes.length);
+  out.set(payload, 1 + serialBytes.length + header.length);
   return out;
 }
 
@@ -255,9 +248,7 @@ export function startWatchServer(options: WatchOptions = {}): WatchHandle {
         });
       } else if (event.kind === "frame") {
         try {
-          ws.sendBinary(
-            frameVideoPacket(serial, event.header, event.payload, event.config, event.keyframe),
-          );
+          ws.sendBinary(frameVideoPacket(serial, event.header, event.payload));
         } catch {}
       } else if (event.kind === "error") {
         ws.data.watches.delete(serial);
