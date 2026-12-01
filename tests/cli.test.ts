@@ -55,8 +55,24 @@ test("public command arguments preserve IDs, Unicode, empty fields and literal d
       ["open", ...phone, "--", "demo.app"],
     ],
     [
+      ["open", ...phone, "--fresh", "demo.app"],
+      ["open", ...phone, "--fresh", "--", "demo.app"],
+    ],
+    [
       ["key", ...phone, "BACK"],
       ["key", ...phone, "--", "BACK"],
+    ],
+    [
+      ["key", ...phone, "WAKEUP", "--meta", "1"],
+      ["key", ...phone, "--meta", "1", "--", "WAKEUP"],
+    ],
+    [
+      ["push", ...phone, "reel.mp4", "/sdcard/DCIM/reel.mp4", "--scan"],
+      ["push", ...phone, "--scan", "--", "reel.mp4", "/sdcard/DCIM/reel.mp4"],
+    ],
+    [
+      ["pull", ...phone, "/sdcard/DCIM/reel.mp4", "local.mp4"],
+      ["pull", ...phone, "--", "/sdcard/DCIM/reel.mp4", "local.mp4"],
     ],
     [
       ["tap", ...phone, "120", "300"],
@@ -118,6 +134,10 @@ test("invalid commands exit with a JSON usage error before accessing Redis", asy
     ["tap", "emu", "A", "--id", "B", "--why", "review"],
     ["set-text", "emu", "x", "--id", "", "--why", "review"],
     ["swipe", "emu", "1", "2", "--why", "review"],
+    ["key", "emu", "NONEXISTENT_KEY", "--why", "review"],
+    ["key", "emu", "BACK", "--meta", "bad", "--why", "review"],
+    ["push", "emu", "local.mp4", "relative/path.mp4", "--why", "review"],
+    ["pull", "emu", "relative/path.mp4", "local.mp4", "--why", "review"],
   ]) {
     const result = await call(...args);
     expect(result.status).toBe(2);

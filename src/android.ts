@@ -1,7 +1,59 @@
 import { resolve } from "node:path";
 import { SaxesParser } from "saxes";
-import { AdbError, devices as adbDevices, shell as adbShell } from "./adb";
+import {
+  AdbError,
+  devices as adbDevices,
+  pull as adbPull,
+  push as adbPush,
+  shell as adbShell,
+  validateRemotePath,
+} from "./adb";
 import { UiAutomator } from "./uiautomator";
+
+export const KEYS: Record<string, number> = {
+  HOME: 3,
+  BACK: 4,
+  DPAD_UP: 19,
+  DPAD_DOWN: 20,
+  DPAD_LEFT: 21,
+  DPAD_RIGHT: 22,
+  DPAD_CENTER: 23,
+  VOLUME_UP: 24,
+  VOLUME_DOWN: 25,
+  POWER: 26,
+  CAMERA: 27,
+  TAB: 61,
+  SPACE: 62,
+  ENTER: 66,
+  DEL: 67,
+  MENU: 82,
+  SEARCH: 84,
+  MEDIA_PLAY_PAUSE: 85,
+  ESCAPE: 111,
+  VOLUME_MUTE: 164,
+  APP_SWITCH: 187,
+  RECENTS: 187,
+  SLEEP: 223,
+  WAKEUP: 224,
+  WAKE: 224,
+};
+
+export function resolveKey(input: string): number {
+  const raw = input.trim().toUpperCase();
+  if (/^\d+$/.test(raw)) {
+    const code = Number(raw);
+    if (code >= 0 && code <= 400) return code;
+    throw new Error("invalid_key");
+  }
+  const normalized = raw.startsWith("KEYCODE_") ? raw.slice("KEYCODE_".length) : raw;
+  const code = KEYS[normalized];
+  if (code === undefined) throw new Error("invalid_key");
+  return code;
+}
+
+function shellQuote(value: string): string {
+  return `'${value.replaceAll("'", "'\\''")}'`;
+}
 
 const FACTS_SCRIPT = [
   "getprop sys.boot_completed",
@@ -199,33 +251,70 @@ export class Android {
     words: string[],
     selector: Selector | undefined,
     beforeInput: () => Promise<void>,
+    flags: { fresh?: boolean; meta?: number; scan?: boolean } = {},
   ): Promise<unknown> {
-    if (
-      command === "open" ||
-      command === "key" ||
-      command === "swipe" ||
-      (command === "tap" && !selector)
-    ) {
-      let cmd: string;
-      if (command === "open") {
-        const pkg = words[0] ?? "";
-        if (!/^[a-zA-Z]\w*(\.\w+)+$/.test(pkg)) throw new Error("invalid_package");
-        cmd = `monkey -p ${pkg} -c android.intent.category.LAUNCHER 1`;
-      } else if (command === "key") {
-        const key = words[0]?.toUpperCase() ?? "";
-        if (!/^[A-Z0-9_]+$/.test(key)) throw new Error("invalid_key");
-        cmd = `input keyevent ${key}`;
-      } else {
-        if (words.length !== (command === "swipe" ? 4 : 2) || words.some((w) => !/^\d+$/.test(w))) {
-          throw new Error("invalid_coordinates");
-        }
-        cmd = command === "swipe" ? `input swipe ${words.join(" ")} 300` : `input tap ${words.join(" ")}`;
+    if (command === "open") {
+      const pkg = words[0] ?? "";
+      if (!/^[a-zA-Z]\w*(\.\w+)+$/.test(pkg)) throw new Error("invalid_package");
+      await beforeInput();
+      if (flags.fresh) {
+        const stopped = await adbShell(this.serial, `am force-stop ${pkg}`);
+        if (stopped.exit !== 0) throw new Error(stopped.output.trim() || "ADB command failed");
       }
+      const { output, exit } = await adbShell(
+        this.serial,
+        `monkey -p ${pkg} -c android.intent.category.LAUNCHER 1`,
+      );
+      if (exit !== 0) throw new Error(output.trim() || "ADB command failed");
+      if (!output.includes("Events injected: 1")) throw new Error("Android refused open");
+      return null;
+    }
+    if (command === "key") {
+      const code = resolveKey(words[0] ?? "");
+      const meta = flags.meta ?? 0;
+      if (!Number.isInteger(meta) || meta < 0) throw new Error("invalid_meta");
+      await beforeInput();
+      const params = meta ? [code, meta] : [code];
+      if ((await this.helper.call("pressKeyCode", params)) !== true) {
+        throw new Error("Android refused key");
+      }
+      return null;
+    }
+    if (command === "push") {
+      const localPath = resolve(words[0] ?? "");
+      const remotePath = words[1] ?? "";
+      validateRemotePath(remotePath);
+      const file = Bun.file(localPath);
+      if (!(await file.exists())) throw new Error("local_file_not_found");
+      const bytes = await file.bytes();
+      await beforeInput();
+      await adbPush(this.serial, bytes, remotePath);
+      if (flags.scan) {
+        await adbShell(
+          this.serial,
+          `am broadcast -a android.intent.action.MEDIA_SCANNER_SCAN_FILE -d ${shellQuote(`file://${remotePath}`)}`,
+        );
+      }
+      return { path: remotePath, bytes: bytes.length };
+    }
+    if (command === "pull") {
+      const remotePath = words[0] ?? "";
+      const localPath = resolve(words[1] ?? "");
+      validateRemotePath(remotePath);
+      await beforeInput();
+      const bytes = await adbPull(this.serial, remotePath);
+      const written = await Bun.write(localPath, bytes);
+      return { path: localPath, bytes: written };
+    }
+    if (command === "swipe" || (command === "tap" && !selector)) {
+      if (words.length !== (command === "swipe" ? 4 : 2) || words.some((w) => !/^\d+$/.test(w))) {
+        throw new Error("invalid_coordinates");
+      }
+      const cmd =
+        command === "swipe" ? `input swipe ${words.join(" ")} 300` : `input tap ${words.join(" ")}`;
       await beforeInput();
       const { output, exit } = await adbShell(this.serial, cmd);
       if (exit !== 0) throw new Error(output.trim() || "ADB command failed");
-      if (command === "open" && !output.includes("Events injected: 1"))
-        throw new Error("Android refused open");
       return null;
     }
     if (command === "state") {

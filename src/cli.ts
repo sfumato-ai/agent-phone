@@ -1,5 +1,7 @@
 #!/usr/bin/env bun
 import { parseArgs } from "node:util";
+import { validateRemotePath } from "./adb";
+import { resolveKey } from "./android";
 import { execute } from "./manager";
 
 const help = `Control an Android USB phone or emulator through local ADB.
@@ -16,11 +18,13 @@ Commands below take SERIAL and --why TASK.
   screenshot FILE.jpg          save the screen
   find LABEL | --id ID         show one matching element
   wait LABEL | --id ID         wait for a match (10 seconds)
-  open PACKAGE                 launch an app
+  open PACKAGE [--fresh]       launch an app (force-stop first with --fresh)
   tap LABEL | --id ID | X Y    tap an element or a point
   set-text TEXT [--id ID]      replace text in the selected or focused field
   swipe X1 Y1 X2 Y2            swipe between two points (300 ms)
-  key KEY                      send one Android key, e.g. BACK or HOME
+  key KEY [--meta N]           send a key (BACK, HOME, WAKEUP, SLEEP, VOLUME_UP, or 0-400)
+  push LOCAL REMOTE [--scan]   push a file onto the phone (--scan updates Gallery)
+  pull REMOTE LOCAL            pull a file from the phone
 
 Use -- before positional text starting with a dash.`;
 
@@ -41,15 +45,25 @@ export function plan(argv: string[], routine?: string): string[] {
       options: {
         why: { type: "string" },
         id: { type: "string" },
+        meta: { type: "string" },
+        fresh: { type: "boolean" },
+        scan: { type: "boolean" },
         local: { type: "boolean" }, // Accepted by existing USB and emulator scripts.
       },
     });
   } catch (error) {
     throw new UsageError(String(error));
   }
-  const { why: given, id } = parsed.values;
+  const { why: given, id, meta, fresh, scan } = parsed.values;
   const [command, serial, ...words] = parsed.positionals;
-  if (command === "devices" && serial === undefined && given === undefined && id === undefined)
+  const noExtra = meta === undefined && !fresh && !scan;
+  if (
+    command === "devices" &&
+    serial === undefined &&
+    given === undefined &&
+    id === undefined &&
+    noExtra
+  )
     return ["phones"];
   if (!serial || !/^[\w.:-]{1,64}$/.test(serial) || serial.startsWith("-"))
     throw new UsageError(help);
@@ -57,33 +71,42 @@ export function plan(argv: string[], routine?: string): string[] {
     (command === "release" || command === "history") &&
     !words.length &&
     given === undefined &&
-    id === undefined
+    id === undefined &&
+    noExtra
   )
     return [command, serial];
   const why = given?.trim();
   if (!why || why.length > 200) throw new UsageError("Give --why with 1 to 200 characters.");
   if (routine !== undefined) {
-    if (words.length || id !== undefined) throw new UsageError(help);
+    if (words.length || id !== undefined || !noExtra) throw new UsageError(help);
     return ["routine-run", serial, `--why=${why}`, "--", routine];
   }
   if (command === "lease") {
     if (why.length > 80) throw new UsageError("A lease task can contain up to 80 characters.");
-    if (words.length || id !== undefined) throw new UsageError(help);
+    if (words.length || id !== undefined || !noExtra) throw new UsageError(help);
     return ["lease", serial, `--task=${why}`];
   }
   if (!command) throw new UsageError(help);
-  const [action, ...options] = actionArgs(command, words, id);
+  const [action, ...options] = actionArgs(command, words, { id, meta, fresh, scan });
   return [action, serial, `--why=${why}`, ...options];
 }
 
-function actionArgs(command: string, words: string[], id?: string): [string, ...string[]] {
+function actionArgs(
+  command: string,
+  words: string[],
+  opts: { id?: string; meta?: string; fresh?: boolean; scan?: boolean } = {},
+): [string, ...string[]] {
+  const { id, meta, fresh, scan } = opts;
   const first = words[0];
   const noId = id === undefined;
+  const noMeta = meta === undefined;
+  const noExtra = noMeta && !fresh && !scan;
 
   if (command === "swipe" || (command === "tap" && words.length === 2)) {
     const count = command === "swipe" ? 4 : 2;
     if (
       !noId ||
+      !noExtra ||
       words.length !== count ||
       !words.every((value) => /^\d+$/.test(value) && Number(value) <= 10000)
     )
@@ -94,23 +117,58 @@ function actionArgs(command: string, words: string[], id?: string): [string, ...
   switch (command) {
     case "state":
     case "snapshot":
-      if (words.length === 0 && noId) return [command === "snapshot" ? "ui" : "state"];
+      if (words.length === 0 && noId && noExtra) return [command === "snapshot" ? "ui" : "state"];
       break;
     case "open":
       if (!first || !/^[A-Za-z]\w*(\.\w+)+$/.test(first))
         throw new UsageError("Invalid Android package.");
-      if (words.length === 1 && noId) return [command, "--", first];
+      if (words.length === 1 && noId && noMeta && !scan) {
+        return fresh ? [command, "--fresh", "--", first] : [command, "--", first];
+      }
       break;
     case "key":
-      if (!first || !/^[A-Za-z0-9_]+$/.test(first)) throw new UsageError("Invalid Android key.");
-      if (words.length === 1 && noId) return [command, "--", first];
+      if (!first) throw new UsageError("Invalid Android key.");
+      try {
+        resolveKey(first);
+      } catch {
+        throw new UsageError("Invalid Android key.");
+      }
+      if (words.length === 1 && noId && !fresh && !scan) {
+        if (!noMeta) {
+          if (!/^\d+$/.test(meta) || Number(meta) > 0x7fffffff)
+            throw new UsageError("Invalid --meta modifier mask.");
+          return [command, "--meta", meta, "--", first];
+        }
+        return [command, "--", first];
+      }
       break;
     case "screenshot":
-      if (words.length === 1 && first && noId) return [command, "--", first];
+      if (words.length === 1 && first && noId && noExtra) return [command, "--", first];
+      break;
+    case "push":
+      if (words.length === 2 && first && words[1] && noId && noMeta && !fresh) {
+        try {
+          validateRemotePath(words[1]);
+        } catch {
+          throw new UsageError("Remote path must be an absolute path without control characters.");
+        }
+        return scan ? [command, "--scan", "--", first, words[1]] : [command, "--", first, words[1]];
+      }
+      break;
+    case "pull":
+      if (words.length === 2 && first && words[1] && noId && noExtra) {
+        try {
+          validateRemotePath(first);
+        } catch {
+          throw new UsageError("Remote path must be an absolute path without control characters.");
+        }
+        return [command, "--", first, words[1]];
+      }
       break;
     case "tap":
     case "find":
     case "wait": {
+      if (!noExtra) break;
       const selector =
         id && !words.length ? { id } : noId && words.length === 1 && first ? { text: first } : null;
       if (!selector) break;
@@ -118,7 +176,7 @@ function actionArgs(command: string, words: string[], id?: string): [string, ...
       return [command, "--on", JSON.stringify(selector)];
     }
     case "set-text":
-      if (words.length !== 1 || first === undefined || id === "") break;
+      if (!noExtra || words.length !== 1 || first === undefined || id === "") break;
       if (id !== undefined) {
         const on = JSON.stringify({ id });
         return ["set-text", "--on", on, "--", first];
@@ -150,14 +208,18 @@ async function run(argv: string[]): Promise<string> {
       if (!Array.isArray(step) || !step.every((v) => typeof v === "string") || !step[0]) {
         throw new Error("Expected a command and string arguments.");
       }
-      if (step[0] === "screenshot")
-        throw new Error("Use screenshot directly to choose a local file.");
+      if (step[0] === "screenshot" || step[0] === "push" || step[0] === "pull")
+        throw new Error(`Use ${step[0]} directly to choose a local file.`);
       const { values, positionals } = parseArgs({
         args: step.slice(1),
         allowPositionals: true,
-        options: { id: { type: "string" } },
+        options: {
+          id: { type: "string" },
+          meta: { type: "string" },
+          fresh: { type: "boolean" },
+        },
       });
-      return actionArgs(step[0], positionals, values.id);
+      return actionArgs(step[0], positionals, values);
     } catch (error) {
       throw new UsageError(`Step ${index + 1}: ${error instanceof Error ? error.message : error}`);
     }

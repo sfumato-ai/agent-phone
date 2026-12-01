@@ -332,7 +332,7 @@ export class Store {
       const message = error instanceof Error ? error.message : "";
       // Driver diagnostics may contain the text supplied to a field.
       const reason =
-        /^(ambiguous|not_found|not_reached|target_moved|device_not_ready|device_busy|operation_lock_lost|not_leased|leased_by_another_owner|redis_unavailable|invalid_package|invalid_key)$/.test(
+        /^(ambiguous|not_found|not_reached|target_moved|device_not_ready|device_busy|operation_lock_lost|not_leased|leased_by_another_owner|redis_unavailable|invalid_package|invalid_key|invalid_meta|invalid_remote_path|local_file_not_found)$/.test(
           message,
         )
           ? message
