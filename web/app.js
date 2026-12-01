@@ -1,0 +1,450 @@
+import { parseBinaryVideoFrame, PhoneDecoder } from "./decoder.js";
+import { createInputController, HARDWARE_KEYCODES } from "./input.js";
+
+const state = {
+  owner: "",
+  route: { view: "wall", serial: null },
+  phones: new Map(),
+  decoders: new Map(),
+  videoStates: new Map(),
+  watched: new Set(),
+  ws: null,
+  wsConnected: false,
+  reconnectTimer: null,
+  historyTimer: null,
+  cards: new Map(),
+  attachedFocusSerial: null,
+};
+
+const dom = {
+  brandHome: document.getElementById("brand-home"),
+  wsPill: document.getElementById("ws-pill"),
+  wsLabel: document.getElementById("ws-label"),
+  summaryCounts: document.getElementById("summary-counts"),
+  ownerLabel: document.getElementById("owner-label"),
+  wallView: document.getElementById("wall-view"),
+  wallEmpty: document.getElementById("wall-empty"),
+  wallGrid: document.getElementById("wall-grid"),
+  focusView: document.getElementById("focus-view"),
+  backBtn: document.getElementById("back-btn"),
+  switcher: document.getElementById("switcher"),
+  focusName: document.getElementById("focus-name"),
+  focusSub: document.getElementById("focus-sub"),
+  focusBanner: document.getElementById("focus-banner"),
+  phoneBezel: document.getElementById("phone-bezel"),
+  bezelScreen: document.getElementById("bezel-screen"),
+  focusCanvas: document.getElementById("focus-canvas"),
+  focusOverlay: document.getElementById("focus-overlay"),
+  focusOverlayTitle: document.getElementById("focus-overlay-title"),
+  focusOverlayDetail: document.getElementById("focus-overlay-detail"),
+  hwBar: document.getElementById("hw-bar"),
+  leaseBadge: document.getElementById("lease-badge"),
+  leaseDetail: document.getElementById("lease-detail"),
+  takeBtn: document.getElementById("take-btn"),
+  releaseBtn: document.getElementById("release-btn"),
+  historyCount: document.getElementById("history-count"),
+  historyList: document.getElementById("history-list"),
+  toast: document.getElementById("toast"),
+};
+
+let toastTimer = null;
+function showToast(text) {
+  dom.toast.textContent = text;
+  dom.toast.hidden = false;
+  clearTimeout(toastTimer);
+  toastTimer = setTimeout(() => {
+    dom.toast.hidden = true;
+  }, 2600);
+}
+
+function phoneTitle(phone) {
+  return phone?.name || phone?.model || phone?.serial || "—";
+}
+
+function phoneMeta(phone) {
+  const parts = [];
+  if (phone.model) parts.push(phone.model);
+  if (phone.android) parts.push(`Android ${phone.android}`);
+  if (typeof phone.battery === "number") parts.push(`${phone.battery}%`);
+  if (typeof phone.tempC === "number") parts.push(`${Math.round(phone.tempC)}°C`);
+  return parts.join(" · ") || phone.serial;
+}
+
+function getPhoneStatus(phone) {
+  if (!phone || phone.state !== "device") {
+    return { kind: "offline", canDrive: false, canTake: false, label: phone?.state ?? "offline" };
+  }
+  if (!phone.lease) {
+    return { kind: "free", canDrive: false, canTake: true, label: "free" };
+  }
+  if (phone.lease.owner === state.owner) {
+    return { kind: "controlling", canDrive: true, canTake: false, label: "you · controlling" };
+  }
+  return {
+    kind: "held",
+    canDrive: false,
+    canTake: false,
+    label: `${phone.lease.owner} · ${phone.lease.task}`,
+  };
+}
+
+function sendWs(payload) {
+  if (!state.ws || state.ws.readyState !== WebSocket.OPEN) return false;
+  state.ws.send(JSON.stringify(payload));
+  return true;
+}
+
+async function takeLease(serial) {
+  const res = await fetch(`/api/phones/${encodeURIComponent(serial)}/lease`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ task: "live watch" }),
+  });
+  if (!res.ok) {
+    const body = await res.json().catch(() => ({}));
+    showToast(body.error || "Cannot take control");
+    return false;
+  }
+  sendWs({ type: "refresh" });
+  return true;
+}
+
+async function releaseLease(serial) {
+  const res = await fetch(`/api/phones/${encodeURIComponent(serial)}/lease`, { method: "DELETE" });
+  if (!res.ok && res.status !== 204) {
+    const body = await res.json().catch(() => ({}));
+    showToast(body.error || "Cannot release");
+    return;
+  }
+  sendWs({ type: "refresh" });
+}
+
+const input = createInputController({
+  state,
+  getPhoneStatus,
+  sendWs,
+  takeLease,
+  onFocusChange: () => {},
+  showToast,
+});
+
+function ensureDecoder(serial) {
+  let dec = state.decoders.get(serial);
+  if (!dec) {
+    dec = new PhoneDecoder(serial, (info) => {
+      if (state.route.view === "focus" && state.route.serial === serial && info.width > 0 && info.height > 0) {
+        dom.bezelScreen.style.aspectRatio = `${info.width} / ${info.height}`;
+      }
+      if (info.hasFrame) {
+        const prev = state.videoStates.get(serial) ?? {};
+        state.videoStates.set(serial, { ...prev, phase: "streaming", width: info.width, height: info.height });
+        renderOverlays(serial);
+      }
+    });
+    state.decoders.set(serial, dec);
+  }
+  return dec;
+}
+
+function syncWatches() {
+  if (!state.wsConnected) return;
+  const desired = new Set();
+  if (state.route.view === "focus" && state.route.serial) {
+    const phone = state.phones.get(state.route.serial);
+    if (phone?.state === "device") desired.add(phone.serial);
+  } else {
+    for (const phone of state.phones.values()) {
+      if (phone.state === "device") desired.add(phone.serial);
+    }
+  }
+  for (const serial of [...state.watched]) {
+    if (!desired.has(serial)) {
+      sendWs({ type: "unwatch", serial });
+      state.watched.delete(serial);
+      state.decoders.get(serial)?.dispose();
+      state.decoders.delete(serial);
+    }
+  }
+  for (const serial of desired) {
+    if (!state.watched.has(serial)) {
+      state.watched.add(serial);
+      state.videoStates.set(serial, { phase: "connecting" });
+      sendWs({ type: "watch", serial });
+    }
+  }
+}
+
+function renderOverlays(serial) {
+  const vs = state.videoStates.get(serial) ?? { phase: "connecting" };
+  const card = state.cards.get(serial);
+  if (card) {
+    card.overlay.hidden = vs.phase === "streaming";
+    card.overlayTitle.textContent = vs.phase === "error" ? "Stream error" : "Connecting";
+    card.overlayDetail.textContent = vs.message ?? "";
+  }
+  if (state.route.view === "focus" && state.route.serial === serial) {
+    dom.focusOverlay.hidden = vs.phase === "streaming";
+    dom.focusOverlayTitle.textContent = vs.phase === "error" ? "Stream error" : "Connecting";
+    dom.focusOverlayDetail.textContent = vs.message ?? "";
+  }
+}
+
+function renderWall() {
+  const list = [...state.phones.values()];
+  dom.wallEmpty.hidden = list.length > 0;
+  const present = new Set(list.map((p) => p.serial));
+  for (const [serial, card] of [...state.cards.entries()]) {
+    if (!present.has(serial)) {
+      card.el.remove();
+      state.cards.delete(serial);
+    }
+  }
+  for (const phone of list) {
+    let card = state.cards.get(phone.serial);
+    if (!card) {
+      const el = document.createElement("article");
+      el.className = "phone-card";
+      el.innerHTML = `
+        <div class="card-head">
+          <h3 class="card-name mono"></h3>
+          <div class="card-sub mono"></div>
+        </div>
+        <div class="card-screen">
+          <canvas class="phone-canvas"></canvas>
+          <div class="stream-overlay">
+            <span class="overlay-badge mono">Connecting</span>
+            <p class="overlay-detail"></p>
+          </div>
+        </div>
+        <div class="card-foot">
+          <div class="card-lease mono"></div>
+        </div>
+      `;
+      el.addEventListener("click", () => {
+        location.hash = `#phone/${encodeURIComponent(phone.serial)}`;
+      });
+      dom.wallGrid.appendChild(el);
+      card = {
+        el,
+        name: el.querySelector(".card-name"),
+        sub: el.querySelector(".card-sub"),
+        canvas: el.querySelector(".phone-canvas"),
+        overlay: el.querySelector(".stream-overlay"),
+        overlayTitle: el.querySelector(".overlay-badge"),
+        overlayDetail: el.querySelector(".overlay-detail"),
+        lease: el.querySelector(".card-lease"),
+      };
+      state.cards.set(phone.serial, card);
+    }
+    const status = getPhoneStatus(phone);
+    card.el.dataset.state = status.kind;
+    card.name.textContent = phoneTitle(phone);
+    card.sub.textContent = phoneMeta(phone);
+    card.lease.textContent = status.label;
+    ensureDecoder(phone.serial).attachCanvas(card.canvas);
+    renderOverlays(phone.serial);
+  }
+}
+
+function renderFocus() {
+  const serial = state.route.serial;
+  const phone = serial ? state.phones.get(serial) : null;
+  dom.switcher.innerHTML = "";
+  for (const p of state.phones.values()) {
+    const btn = document.createElement("button");
+    btn.type = "button";
+    btn.className = "switch-tab";
+    btn.setAttribute("aria-selected", String(p.serial === serial));
+    btn.textContent = phoneTitle(p);
+    btn.addEventListener("click", () => {
+      location.hash = `#phone/${encodeURIComponent(p.serial)}`;
+    });
+    dom.switcher.appendChild(btn);
+  }
+
+  if (!phone) {
+    dom.focusName.textContent = serial || "—";
+    dom.focusSub.textContent = "Disconnected";
+    dom.focusBanner.textContent = "offline";
+    return;
+  }
+
+  const status = getPhoneStatus(phone);
+  dom.focusName.textContent = phoneTitle(phone);
+  dom.focusSub.textContent = phoneMeta(phone);
+  dom.phoneBezel.dataset.state = status.kind;
+  dom.focusBanner.textContent =
+    status.kind === "controlling"
+      ? "live control · click, drag, scroll, type, or paste"
+      : status.kind === "free"
+        ? "read-only · click screen or Take control to drive"
+        : `read-only · ${status.label}`;
+  dom.leaseBadge.textContent = status.kind;
+  dom.leaseDetail.textContent = phone.lease
+    ? `${phone.lease.owner} · ${phone.lease.task}`
+    : "No active lease on this device.";
+  dom.takeBtn.hidden = status.kind === "controlling";
+  dom.takeBtn.disabled = !status.canTake;
+  dom.releaseBtn.hidden = status.kind !== "controlling";
+  for (const btn of dom.hwBar.querySelectorAll(".hw-btn")) {
+    btn.disabled = !status.canDrive;
+  }
+
+  if (state.attachedFocusSerial !== serial) {
+    if (state.attachedFocusSerial) {
+      state.decoders.get(state.attachedFocusSerial)?.detachCanvas(dom.focusCanvas);
+    }
+    state.attachedFocusSerial = serial;
+  }
+  ensureDecoder(serial).attachCanvas(dom.focusCanvas);
+  renderOverlays(serial);
+  input.reconcile();
+}
+
+async function refreshHistory() {
+  if (state.route.view !== "focus" || !state.route.serial) return;
+  try {
+    const res = await fetch(`/api/phones/${encodeURIComponent(state.route.serial)}/history`);
+    if (!res.ok) return;
+    const data = await res.json();
+    const events = Array.isArray(data.events) ? data.events.slice(0, 30) : [];
+    dom.historyCount.textContent = String(events.length);
+    dom.historyList.innerHTML = "";
+    for (const ev of events) {
+      const row = document.createElement("div");
+      row.className = "history-row mono";
+      const time = ev.at ? new Date(ev.at * 1000).toLocaleTimeString() : "";
+      row.innerHTML = `
+        <div class="history-top">
+          <span>${ev.action ?? ""} (${ev.status ?? ""})</span>
+          <span>${time}</span>
+        </div>
+        <div class="history-why">${ev.owner ?? ""}${ev.why ? ` · ${ev.why}` : ""}</div>
+      `;
+      dom.historyList.appendChild(row);
+    }
+  } catch {}
+}
+
+function renderRoute() {
+  const match = /^#phone\/(.+)$/.exec(location.hash);
+  if (match) {
+    state.route = { view: "focus", serial: decodeURIComponent(match[1]) };
+  } else {
+    state.route = { view: "wall", serial: null };
+    input.flush();
+  }
+  dom.wallView.hidden = state.route.view !== "wall";
+  dom.focusView.hidden = state.route.view !== "focus";
+  if (state.route.view === "wall") renderWall();
+  else {
+    renderFocus();
+    void refreshHistory();
+  }
+  syncWatches();
+}
+
+function connectWs() {
+  clearTimeout(state.reconnectTimer);
+  const proto = location.protocol === "https:" ? "wss:" : "ws:";
+  const ws = new WebSocket(`${proto}//${location.host}/ws`);
+  ws.binaryType = "arraybuffer";
+  state.ws = ws;
+  dom.wsPill.dataset.state = "connecting";
+  dom.wsLabel.textContent = "connecting";
+
+  ws.addEventListener("open", () => {
+    state.wsConnected = true;
+    dom.wsPill.dataset.state = "ready";
+    dom.wsLabel.textContent = "live";
+    syncWatches();
+  });
+
+  ws.addEventListener("message", (event) => {
+    if (event.data instanceof ArrayBuffer) {
+      const frame = parseBinaryVideoFrame(event.data);
+      if (!frame) return;
+      ensureDecoder(frame.serial).handlePacket(frame);
+      const vs = state.videoStates.get(frame.serial);
+      if (vs?.phase !== "streaming") {
+        state.videoStates.set(frame.serial, { ...(vs ?? {}), phase: "streaming" });
+        renderOverlays(frame.serial);
+      }
+      return;
+    }
+    let msg;
+    try {
+      msg = JSON.parse(event.data);
+    } catch {
+      return;
+    }
+    if (msg.type === "ready") {
+      state.owner = msg.owner || "";
+      dom.ownerLabel.textContent = state.owner || "—";
+      if (msg.initialSerial && !location.hash) {
+        location.hash = `#phone/${encodeURIComponent(msg.initialSerial)}`;
+      }
+    } else if (msg.type === "phones") {
+      state.phones.clear();
+      for (const p of msg.phones ?? []) state.phones.set(p.serial, p);
+      const c = msg.counts ?? { active: 0, busy: 0 };
+      dom.summaryCounts.textContent = `${c.active} ready · ${c.busy} busy`;
+      if (state.route.view === "wall") renderWall();
+      else renderFocus();
+      syncWatches();
+    } else if (msg.type === "video.meta") {
+      ensureDecoder(msg.serial).setMetaDimensions(msg.width, msg.height);
+      state.videoStates.set(msg.serial, {
+        phase: "streaming",
+        width: msg.width,
+        height: msg.height,
+      });
+      if (state.route.view === "focus" && state.route.serial === msg.serial && msg.width && msg.height) {
+        dom.bezelScreen.style.aspectRatio = `${msg.width} / ${msg.height}`;
+      }
+      renderOverlays(msg.serial);
+    } else if (msg.type === "video.error") {
+      state.watched.delete(msg.serial);
+      state.videoStates.set(msg.serial, { phase: "error", message: msg.message || msg.error });
+      renderOverlays(msg.serial);
+    } else if (msg.type === "control.error") {
+      showToast(msg.error || "Control refused");
+    }
+  });
+
+  ws.addEventListener("close", () => {
+    state.wsConnected = false;
+    state.watched.clear();
+    dom.wsPill.dataset.state = "connecting";
+    dom.wsLabel.textContent = "reconnecting";
+    input.flush();
+    state.reconnectTimer = setTimeout(connectWs, 1500);
+  });
+}
+
+dom.brandHome.addEventListener("click", () => {
+  location.hash = "";
+});
+dom.backBtn.addEventListener("click", () => {
+  location.hash = "";
+});
+dom.takeBtn.addEventListener("click", () => {
+  if (state.route.serial) void takeLease(state.route.serial);
+});
+dom.releaseBtn.addEventListener("click", () => {
+  if (state.route.serial) void releaseLease(state.route.serial);
+});
+for (const btn of dom.hwBar.querySelectorAll(".hw-btn")) {
+  btn.addEventListener("click", () => {
+    const code = HARDWARE_KEYCODES[btn.dataset.hwKey];
+    if (!state.route.serial || code === undefined) return;
+    sendWs({ type: "key", serial: state.route.serial, action: "down", keycode: code, meta: 0 });
+    sendWs({ type: "key", serial: state.route.serial, action: "up", keycode: code, meta: 0 });
+  });
+}
+
+window.addEventListener("hashchange", renderRoute);
+input.bind();
+renderRoute();
+connectWs();
+state.historyTimer = setInterval(refreshHistory, 2500);

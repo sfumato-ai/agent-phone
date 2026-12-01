@@ -1,0 +1,84 @@
+/* Sfumato · design tokens · Smoke & Signal. Dark is the default theme; light is bone paper with lamp ink. */
+
+@import url("https://fonts.googleapis.com/css2?family=Martian+Mono:wdth,wght@87.5,400;87.5,500;87.5,600;100,400;100,500&family=Host+Grotesk:wght@400;500;600&display=swap");
+
+:root {
+  /* Palette: warm black (lamp), warm greys (smoke), paper (bone), one accent (cinnabar). */
+  --lamp-950: oklch(0.150 0.006 60);   /* #0d0b09 */
+  --lamp-900: oklch(0.185 0.007 60);   /* #151210 */
+  --lamp-850: oklch(0.225 0.008 60);   /* #1f1b18 */
+  --smoke-700: oklch(0.330 0.009 65);  /* #393431 */
+  --smoke-600: oklch(0.450 0.010 65);  /* #595450 */
+  --smoke-500: oklch(0.600 0.010 70);  /* #847f7a */
+  --smoke-400: oklch(0.700 0.010 70);  /* #a39d98 */
+  --smoke-300: oklch(0.820 0.010 75);  /* #c8c3bd */
+  --bone-200: oklch(0.900 0.012 80);   /* #e2ddd5 */
+  --bone-100: oklch(0.955 0.012 80);   /* #f4efe7 */
+  --bone-50: oklch(0.982 0.008 80);    /* #fcf9f3 */
+  --cinnabar-400: oklch(0.700 0.175 35); /* #f76f4d */
+  --cinnabar-500: oklch(0.640 0.205 33); /* #ee4b2b */
+  --cinnabar-600: oklch(0.560 0.190 32); /* #cc361e */
+
+  /* Pigments: the picture treatment's palette (site/treat.js mirrors these). Pictures only, never UI. */
+  --pigment-umber: #603e26;
+  --pigment-sienna: #a8562e;
+  --pigment-ochre: #d6a052;
+  --pigment-bone: #f4efe7;
+  --pigment-cinnabar: #ee4b2b;
+  --pigment-lapis: #3e5ca0;
+
+  /* Roles, dark (default). Contrast ratios are against --bg. */
+  --bg: var(--lamp-950);
+  --surface: var(--lamp-900);
+  --raised: var(--lamp-850);
+  --line: var(--smoke-700);            /* 1.60:1, decorative rules only */
+  --line-strong: var(--smoke-600);
+  --text: var(--bone-100);             /* 17.2:1 */
+  --text-muted: var(--smoke-400);      /* 7.3:1 */
+  --text-faint: var(--smoke-500);      /* 5.0:1 on bg, 4.7:1 on surface: labels and meta only */
+  --accent: var(--cinnabar-500);       /* 5.3:1 as text; the live/new dot */
+  --accent-ink: var(--lamp-950);       /* text on accent: 5.3:1 */
+  --accent-text: var(--cinnabar-400);  /* 6.9:1 for red words on dark */
+  --focus: var(--cinnabar-400);
+
+  /* Type */
+  --font-mono: "Martian Mono", ui-monospace, monospace;   /* voice: display, labels, data */
+  --font-sans: "Host Grotesk", ui-sans-serif, system-ui, sans-serif; /* reading: body, UI text */
+  --mono-stretch: 87.5%;
+  --text-display-xl: 96px;  --lh-display-xl: 0.95; --track-display: -0.045em;
+  --text-display: 64px;     --lh-display: 1.0;
+  --text-h1: 40px;          --lh-h1: 1.05;  --track-h1: -0.03em;
+  --text-h2: 28px;          --lh-h2: 1.15;  --track-h2: -0.02em;
+  --text-h3: 20px;          --lh-h3: 1.3;
+  --text-body-lg: 18px;     --lh-body: 1.55;
+  --text-body: 15px;
+  --text-small: 13px;
+  --text-label: 11px;       --track-label: 0.12em;
+
+  /* Space: 4 px base */
+  --s-1: 4px; --s-2: 8px; --s-3: 12px; --s-4: 16px; --s-6: 24px; --s-8: 32px;
+  --s-12: 48px; --s-16: 64px; --s-24: 96px; --s-32: 128px;
+
+  /* Radii: pictures are prints (2), controls are keys (6), panels are cards (10) */
+  --r-print: 2px; --r-control: 6px; --r-card: 10px; --r-icon: 22.5%;
+
+  /* Motion: smoke eases out slowly, signal steps */
+  --ease-smoke: cubic-bezier(0.22, 1, 0.36, 1);
+  --dur-fast: 120ms; --dur: 240ms; --dur-slow: 640ms;
+  --steps-ramp: steps(4, jump-end);
+}
+
+:root[data-theme="light"] {
+  --bg: var(--bone-50);
+  --surface: var(--bone-100);
+  --raised: #ffffff;
+  --line: var(--bone-200);
+  --line-strong: var(--smoke-300);
+  --text: var(--lamp-950);             /* 18.7:1 */
+  --text-muted: var(--smoke-600);      /* 7.1:1 */
+  --text-faint: oklch(0.540 0.010 70); /* #736e69, 4.8:1 */
+  --accent: var(--cinnabar-500);       /* dot and fills only on light */
+  --accent-ink: var(--lamp-950);
+  --accent-text: var(--cinnabar-600);  /* 4.9:1 */
+  --focus: var(--cinnabar-600);
+}

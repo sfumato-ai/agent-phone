@@ -3,12 +3,14 @@ import { parseArgs } from "node:util";
 import { validateRemotePath } from "./adb";
 import { resolveKey } from "./android";
 import { execute } from "./manager";
+import { startWatchServer } from "./watch";
 
 const help = `Control an Android USB phone or emulator through local ADB.
 agent-phone devices
 agent-phone lease SERIAL --why TASK
 agent-phone release SERIAL
 agent-phone history SERIAL
+agent-phone watch [SERIAL] [--port 8039] [--host 127.0.0.1]
 agent-phone routine save NAME FILE.json | list | show NAME
 agent-phone routine run NAME SERIAL --why TASK
 
@@ -186,8 +188,50 @@ function actionArgs(
   throw new UsageError(help);
 }
 
+async function runWatch(argv: string[]): Promise<void> {
+  let parsed;
+  try {
+    parsed = parseArgs({
+      args: argv,
+      allowPositionals: true,
+      options: {
+        port: { type: "string" },
+        host: { type: "string" },
+      },
+    });
+  } catch (error) {
+    throw new UsageError(String(error));
+  }
+  if (parsed.positionals.length > 1) throw new UsageError(help);
+  const serial = parsed.positionals[0];
+  if (serial !== undefined && (!/^[\w.:-]{1,64}$/.test(serial) || serial.startsWith("-"))) {
+    throw new UsageError(help);
+  }
+  const port = parsed.values.port === undefined ? 8039 : Number(parsed.values.port);
+  if (!Number.isInteger(port) || port < 0 || port > 65535) {
+    throw new UsageError("Give --port as an integer from 0 to 65535.");
+  }
+  const host = parsed.values.host?.trim() || "127.0.0.1";
+  const handle = startWatchServer({ host, port, initialSerial: serial });
+  process.stdout.write(
+    JSON.stringify({ ok: true, url: handle.url, port: handle.port, owner: handle.owner }) + "\n",
+  );
+  await new Promise<void>((resolve) => {
+    const shutdown = () => {
+      handle.stop();
+      resolve();
+    };
+    process.once("SIGINT", shutdown);
+    process.once("SIGTERM", shutdown);
+  });
+}
+
 async function run(argv: string[]): Promise<string> {
   if (!argv.length || (argv.length === 1 && argv[0] === "--help")) return help + "\n";
+  if (argv[0] === "watch") {
+    await runWatch(argv.slice(1));
+    return "";
+  }
   if (argv[0] !== "routine") return call(plan(argv));
   const [, verb, name, ...rest] = argv;
   if (verb === "list" && name === undefined) return call(["routine-list"]);
