@@ -1,6 +1,7 @@
 import { resolve } from "node:path";
 import { SaxesParser } from "saxes";
-import { adb, UiAutomator } from "./uiautomator";
+import { devices as adbDevices, shell as adbShell } from "./adb";
+import { UiAutomator } from "./uiautomator";
 
 export type Selector = { text?: string; id?: string };
 type Control = {
@@ -18,19 +19,7 @@ type Control = {
 export async function listDevices(): Promise<
   Array<{ serial: string; state: string; model: string }>
 > {
-  const output = await adb(["devices", "-l"]);
-  const devices = [];
-  for (const line of output.split("\n").slice(1)) {
-    const match = /^(\S+)\s+(no permissions|\S+)/.exec(line.trim());
-    if (match?.[1] && match[2]) {
-      devices.push({
-        serial: match[1],
-        state: match[2],
-        model: /\bmodel:(\S+)/.exec(line)?.[1] ?? "",
-      });
-    }
-  }
-  return devices;
+  return adbDevices();
 }
 
 function elements(xml: string, on?: Selector): Control[] {
@@ -137,41 +126,40 @@ export class Android {
     selector: Selector | undefined,
     beforeInput: () => Promise<void>,
   ): Promise<unknown> {
-    const base = ["-s", this.serial, "shell"];
     if (
       command === "open" ||
       command === "key" ||
       command === "swipe" ||
       (command === "tap" && !selector)
     ) {
-      let shell: string[];
+      let cmd: string;
       if (command === "open") {
         const pkg = words[0] ?? "";
         if (!/^[a-zA-Z]\w*(\.\w+)+$/.test(pkg)) throw new Error("invalid_package");
-        shell = ["monkey", "-p", pkg, "-c", "android.intent.category.LAUNCHER", "1"];
+        cmd = `monkey -p ${pkg} -c android.intent.category.LAUNCHER 1`;
       } else if (command === "key") {
         const key = words[0]?.toUpperCase() ?? "";
         if (!/^[A-Z0-9_]+$/.test(key)) throw new Error("invalid_key");
-        shell = ["input", "keyevent", key];
+        cmd = `input keyevent ${key}`;
       } else {
         if (words.length !== (command === "swipe" ? 4 : 2) || words.some((w) => !/^\d+$/.test(w))) {
           throw new Error("invalid_coordinates");
         }
-        shell = ["input", command, ...words];
-        if (command === "swipe") shell.push("300");
+        cmd = command === "swipe" ? `input swipe ${words.join(" ")} 300` : `input tap ${words.join(" ")}`;
       }
       await beforeInput();
-      const result = await adb([...base, ...shell]);
-      if (command === "open" && !result.includes("Events injected: 1"))
+      const { output, exit } = await adbShell(this.serial, cmd);
+      if (exit !== 0) throw new Error(output.trim() || "ADB command failed");
+      if (command === "open" && !output.includes("Events injected: 1"))
         throw new Error("Android refused open");
       return null;
     }
     if (command === "state") {
       const [info, ime] = await Promise.all([
         this.helper.call<{ screenOn: boolean; currentPackageName: string }>("deviceInfo"),
-        adb([...base, "dumpsys", "input_method"]),
+        adbShell(this.serial, "dumpsys input_method"),
       ]);
-      const shown = /\b(?:mInputShown|inputShown)=(true|false)/.exec(ime)?.[1];
+      const shown = /\b(?:mInputShown|inputShown)=(true|false)/.exec(ime.output)?.[1];
       return {
         screenOn: info.screenOn,
         app: info.currentPackageName,
