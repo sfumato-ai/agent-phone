@@ -1,0 +1,101 @@
+export type Device = {
+  serial: string;
+  state: string;
+  model: string;
+};
+
+export type DeviceInfo = Device & {
+  name?: string;
+  android?: string;
+  battery?: number | null;
+  tempC?: number | null;
+  problem?: string | null;
+};
+
+export type DeviceFacts = {
+  booted: boolean;
+  android: string;
+  name: string;
+  battery: number | null;
+  tempC: number | null;
+};
+
+export type ShellResult = {
+  output: string;
+  exit: number;
+};
+
+export type AdbStream = {
+  read(size?: number): Promise<Buffer>;
+  write(bytes: Uint8Array | Buffer): void;
+  close(): void;
+};
+
+export type Selector = {
+  text?: string;
+  id?: string;
+};
+
+export type ActionFlags = {
+  fresh?: boolean;
+  meta?: number;
+  scan?: boolean;
+};
+
+export type MirrorInput =
+  | {
+      kind: "touch";
+      action: "down" | "move" | "up" | "cancel";
+      x: number;
+      y: number;
+      width: number;
+      height: number;
+    }
+  | {
+      kind: "scroll";
+      x: number;
+      y: number;
+      width: number;
+      height: number;
+      hScroll: number;
+      vScroll: number;
+    }
+  | {
+      kind: "key";
+      action: "down" | "up";
+      keycode: number;
+      meta: number;
+      repeat?: number;
+    }
+  | { kind: "text"; text: string }
+  | { kind: "paste"; text: string };
+
+export type MirrorPacket =
+  | {
+      kind: "meta";
+      codec: "h264";
+      width: number;
+      height: number;
+      deviceWidth: number;
+      deviceHeight: number;
+    }
+  | { kind: "frame"; header: Uint8Array; payload: Uint8Array; config: boolean; keyframe: boolean };
+
+export type MirrorEvent =
+  | MirrorPacket
+  | { kind: "error"; type: string; message: string }
+  | { kind: "closed"; reason: string };
+
+export type WatchOptions = {
+  host?: string;
+  port?: number;
+  initialSerial?: string;
+  listDevices?: (probe?: boolean) => Promise<DeviceInfo[]>;
+};
+
+export type WatchHandle = {
+  url: string;
+  port: number;
+  owner: string;
+  stop: () => void;
+};

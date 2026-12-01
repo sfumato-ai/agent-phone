@@ -1,8 +1,9 @@
 import { Android, listDevices } from "./android";
 import { Store } from "./store";
+import type { ActionFlags, DeviceInfo, Selector } from "./types";
 
 interface Devices {
-  listDevices(): Promise<{ serial: string; model: string; state: string }[]>;
+  listDevices(probe?: boolean): Promise<DeviceInfo[]>;
   android(serial: string): Pick<Android, "drive" | "close">;
 }
 
@@ -11,12 +12,19 @@ const local: Devices = { listDevices, android: (serial) => new Android(serial) }
 // Saved routines use these same argument arrays. Text after "--" is always literal.
 function actionOptions(options: string[]) {
   const split = options.indexOf("--");
-  const flags = split < 0 ? options : options.slice(0, split);
+  const rawFlags = split < 0 ? options : options.slice(0, split);
   const words = split < 0 ? [] : options.slice(split + 1);
-  let selector: { id?: string; text?: string } | undefined;
-  if (flags[0] === "--on") selector = JSON.parse(flags[1]!);
-  if (flags[0] === "--until") selector = JSON.parse(flags[1]!).see;
-  return { words, selector };
+  let selector: Selector | undefined;
+  const flags: ActionFlags = {};
+  for (let i = 0; i < rawFlags.length; i++) {
+    const flag = rawFlags[i];
+    if (flag === "--on") selector = JSON.parse(rawFlags[++i]!);
+    else if (flag === "--until") selector = JSON.parse(rawFlags[++i]!).see;
+    else if (flag === "--fresh") flags.fresh = true;
+    else if (flag === "--scan") flags.scan = true;
+    else if (flag === "--meta") flags.meta = Number(rawFlags[++i]);
+  }
+  return { words, selector, flags };
 }
 
 async function runRoutine(
@@ -84,7 +92,7 @@ export async function execute(
 
     const why = reason.slice(reason.indexOf("=") + 1);
     const checkReady = async () => {
-      const phones = await devices.listDevices();
+      const phones = await devices.listDevices(false);
       if (!phones.some((p) => p.serial === serial && p.state === "device"))
         throw new Error("device_not_ready");
     };
@@ -106,9 +114,11 @@ export async function execute(
         await store.requireOwner(serial);
       };
       const drive = (action: string, flags: string[], details: Record<string, unknown> = {}) => {
-        const { selector, words } = actionOptions(flags);
+        const { selector, words, flags: parsedFlags } = actionOptions(flags);
         if (["open", "key", "swipe"].includes(action) || (action === "tap" && !selector))
           details.arguments = words;
+        if (action === "push" && words[1]) details.remotePath = words[1];
+        if (action === "pull" && words[0]) details.remotePath = words[0];
         if (action !== "wait" && selector?.id) details.targetId = selector.id;
         return store.audit(
           serial,
@@ -117,7 +127,7 @@ export async function execute(
           async () => {
             await store.requireOwner(serial);
             await checkReady();
-            return android.drive(action, words, selector, beforeInput);
+            return android.drive(action, words, selector, beforeInput, parsedFlags);
           },
           details,
         );
@@ -129,7 +139,7 @@ export async function execute(
           return await runRoutine(store, serial, name, why, extend, drive);
         }
         const answer = await drive(command!, options);
-        return ["ui", "find", "screenshot"].includes(command!)
+        return ["ui", "find", "screenshot", "push", "pull"].includes(command!)
           ? answer
           : { action: command, answer };
       } finally {

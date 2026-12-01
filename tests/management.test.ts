@@ -1,9 +1,9 @@
 import { afterAll, afterEach, beforeAll, beforeEach, expect, test } from "bun:test";
-import { RedisClient } from "bun";
 import { createHash } from "node:crypto";
 import { mkdtemp, rm } from "node:fs/promises";
 import { hostname, tmpdir, userInfo } from "node:os";
 import { join } from "node:path";
+import { RedisClient } from "bun";
 import { execute } from "../src/manager";
 
 const prefix = `agent-phone:${hostname()}:`;
@@ -14,7 +14,16 @@ let folder: string;
 let socket: string;
 let server: Bun.Subprocess | undefined;
 let redis: RedisClient;
-type Phone = { serial: string; state: string; model: string };
+type Phone = {
+  serial: string;
+  state: string;
+  model: string;
+  name?: string;
+  android?: string;
+  battery?: number | null;
+  tempC?: number | null;
+  problem?: string | null;
+};
 let online: Phone[];
 type Selector = { text?: string; id?: string };
 type Input = { command: string; words: string[]; selector?: Selector };
@@ -328,5 +337,75 @@ test("CLI preserves a saved routine when a replacement contains an invalid step"
   expect(await routine("show", "editing")).toEqual({
     status: 0,
     result: { ok: true, name: "editing", steps },
+  });
+});
+
+test("inventory retains Settings device name across disconnects and flags unhealthy phones", async () => {
+  online = [
+    {
+      serial: "one",
+      state: "device",
+      model: "SM_J730F",
+      name: "Galaxy J7",
+      android: "9",
+      battery: 88,
+      tempC: 30.5,
+      problem: null,
+    },
+    {
+      serial: "two",
+      state: "device",
+      model: "SM_A165F",
+      name: "Lab A16",
+      android: "15",
+      battery: 10,
+      tempC: 28.0,
+      problem: "battery_low",
+    },
+  ];
+  expect(await run(["phones"])).toMatchObject({
+    counts: { known: 2, active: 1, available: 1, busy: 0 },
+    phones: [
+      {
+        serial: "one",
+        name: "Galaxy J7",
+        android: "9",
+        battery: 88,
+        tempC: 30.5,
+        healthy: true,
+        problem: null,
+      },
+      {
+        serial: "two",
+        name: "Lab A16",
+        android: "15",
+        battery: 10,
+        tempC: 28.0,
+        healthy: false,
+        problem: "battery_low",
+      },
+    ],
+  });
+  online = [];
+  expect(await run(["phones"])).toMatchObject({
+    counts: { known: 2, active: 0, available: 0, busy: 0 },
+    phones: [
+      {
+        serial: "one",
+        name: "Galaxy J7",
+        state: "disconnected",
+        problem: "disconnected",
+        battery: null,
+        tempC: null,
+      },
+      {
+        serial: "two",
+        name: "Lab A16",
+        state: "disconnected",
+        problem: "disconnected",
+        battery: null,
+        tempC: null,
+      },
+    ],
   });
 });

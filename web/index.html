@@ -1,0 +1,116 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <meta name="color-scheme" content="dark" />
+    <title>agent-phone · watch</title>
+    <link rel="icon" href="./favicon.svg" type="image/svg+xml" />
+    <link rel="stylesheet" href="./tokens.css" />
+    <link rel="stylesheet" href="./style.css" />
+  </head>
+  <body>
+    <div class="app-shell">
+      <header class="topbar">
+        <div class="topbar-left">
+          <button id="brand-home" type="button" class="brand-btn" title="All phones">
+            <img src="./sfumato-mark.svg" width="16" height="16" alt="" class="sfumato-mark" />
+            <span class="brand-name mono">agent-phone</span>
+          </button>
+          <span class="topbar-sep mono" aria-hidden="true">/</span>
+          <div id="ws-pill" class="ws-pill mono" data-state="connecting">
+            <span class="status-dot" aria-hidden="true"></span>
+            <span id="ws-label">connecting</span>
+          </div>
+          <span class="topbar-sep mono summary-sep" aria-hidden="true">·</span>
+          <span id="summary-counts" class="summary-counts mono">0 ready</span>
+        </div>
+        <div class="topbar-right">
+          <span id="owner-label" class="owner-label mono">—</span>
+        </div>
+      </header>
+
+      <main id="wall-view" class="wall-view">
+        <div id="wall-empty" class="empty-state" hidden>
+          <div class="empty-icon mono" aria-hidden="true">░▒▓█</div>
+          <h2 class="mono">No phones connected.</h2>
+          <p>Plug an Android device in over USB or start an emulator.</p>
+        </div>
+        <div id="wall-grid" class="wall-grid"></div>
+      </main>
+
+      <main id="focus-view" class="focus-view" hidden>
+        <div class="focus-subbar">
+          <button id="back-btn" type="button" class="btn btn-sm">← all phones</button>
+          <span class="topbar-sep mono" aria-hidden="true">/</span>
+          <div id="switcher" class="switcher" role="tablist"></div>
+        </div>
+
+        <div class="focus-layout">
+          <section class="stage">
+            <div class="stage-meta">
+              <h2 id="focus-name" class="mono">—</h2>
+              <span id="focus-sub" class="stage-sub mono"></span>
+            </div>
+
+            <div id="focus-banner" class="banner mono">read-only</div>
+
+            <div id="phone-bezel" class="phone-bezel" data-state="free">
+              <div
+                id="bezel-screen"
+                class="bezel-screen"
+                role="application"
+                tabindex="-1"
+                aria-label="Live phone screen"
+              >
+                <canvas id="focus-canvas" class="phone-canvas"></canvas>
+                <div id="focus-ripple-layer" class="ripple-layer" aria-hidden="true"></div>
+                <div id="focus-overlay" class="stream-overlay" hidden>
+                  <span id="focus-overlay-title" class="overlay-badge mono">Connecting</span>
+                  <p id="focus-overlay-detail" class="overlay-detail"></p>
+                </div>
+              </div>
+            </div>
+
+            <div id="hw-bar" class="hw-bar">
+              <button type="button" class="hw-btn" data-hw-key="BACK">◁ Back</button>
+              <button type="button" class="hw-btn" data-hw-key="HOME">○ Home</button>
+              <button type="button" class="hw-btn" data-hw-key="APP_SWITCH">□ Recents</button>
+              <span class="hw-sep" aria-hidden="true"></span>
+              <button type="button" class="hw-btn" data-hw-key="WAKEUP">Wake</button>
+              <button type="button" class="hw-btn" data-hw-key="SLEEP">Sleep</button>
+              <span class="hw-sep" aria-hidden="true"></span>
+              <button type="button" class="hw-btn" data-hw-key="VOLUME_DOWN">Vol −</button>
+              <button type="button" class="hw-btn" data-hw-key="VOLUME_UP">Vol +</button>
+            </div>
+          </section>
+
+          <aside class="inspector">
+            <section class="panel">
+              <div class="panel-head">
+                <span class="panel-label mono">SESSION</span>
+                <span id="lease-badge" class="pill mono">free</span>
+              </div>
+              <p id="lease-detail" class="lease-detail mono">Click Take control or tap the screen.</p>
+              <div class="panel-actions">
+                <button id="take-btn" type="button" class="btn btn-primary">Take control</button>
+                <button id="release-btn" type="button" class="btn" hidden>Release</button>
+              </div>
+            </section>
+
+            <section class="panel history-panel">
+              <div class="panel-head">
+                <span class="panel-label mono">HISTORY</span>
+                <span id="history-count" class="pill mono">0</span>
+              </div>
+              <div id="history-list" class="history-list"></div>
+            </section>
+          </aside>
+        </div>
+      </main>
+    </div>
+
+    <div id="toast" class="toast mono" role="status" hidden></div>
+    <script type="module" src="./app.js"></script>
+  </body>
+</html>

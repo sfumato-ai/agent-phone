@@ -1,13 +1,22 @@
-import { RedisClient } from "bun";
 import { createHash, randomUUID } from "node:crypto";
 import { readFile, rm } from "node:fs/promises";
-import { hostname, homedir, userInfo } from "node:os";
+import { hostname, userInfo } from "node:os";
 import { join } from "node:path";
+import { RedisClient } from "bun";
+import * as env from "./env";
+import type { DeviceInfo } from "./types";
 
 type Lease = { owner: string; task: string; since: number; until: number };
 type Routine = { steps: string[][]; commands: string[][] };
-type Device = { serial: string; state: string; model: string };
-type Seen = { model: string; lastSeen: number };
+type Seen = {
+  model: string;
+  name?: string;
+  android?: string;
+  battery?: number | null;
+  tempC?: number | null;
+  problem?: string | null;
+  lastSeen: number;
+};
 type Details = Record<string, unknown>;
 type Update<T> = { command?: [string, ...string[]]; result: T };
 
@@ -23,13 +32,9 @@ export class Store {
   private ready?: Promise<void>;
 
   constructor() {
-    const label = (process.env.AGENT_PHONE_OWNER ?? "").trim();
-    if ([...label].length > 80 || /[\u0000-\u001f]/.test(label)) throw new Error("invalid_owner");
+    const label = env.ownerLabel();
     this.owner = label ? `${this.user}/${label}` : this.user;
-    this.url = (process.env.AGENT_PHONE_REDIS_URL ?? "redis://127.0.0.1:6379/0").replace(
-      /^unix:/,
-      "redis+unix:",
-    );
+    this.url = env.redisUrl();
     this.db = this.client();
   }
 
@@ -60,7 +65,10 @@ export class Store {
   private async send<T>(command: string, args: string[], db = this.db): Promise<T> {
     const timeout = setTimeout(() => db.close(), 5000);
     try {
-      if (db === this.db) await (this.ready ??= this.connect(db));
+      if (db === this.db) {
+        if (!this.ready) this.ready = this.connect(db);
+        await this.ready;
+      }
       return await db.send(command, args);
     } catch {
       throw new Error("redis_unavailable");
@@ -162,8 +170,7 @@ export class Store {
   }
 
   async migrateFileLease(serial: string, locked = false): Promise<void> {
-    const root =
-      process.env.AGENT_PHONE_LOCAL_STATE ?? join(homedir(), ".agent-phone", "local-leases");
+    const root = env.localLeaseDir();
     const path = join(root, createHash("sha256").update(serial).digest("hex"));
     if (!locked) {
       if (!(await Bun.file(path).exists())) return;
@@ -198,18 +205,37 @@ export class Store {
     await rm(path);
   }
 
-  async inventory(devices: Device[]) {
+  async inventory(devices: DeviceInfo[]) {
     const key = this.prefix + "inventory";
     const now = seconds();
-    const live = new Map(devices.map((device) => [device.serial, device.state]));
+    const existing = await this.send<Record<string, string>>("HGETALL", [key]);
+    const live = new Map(devices.map((device) => [device.serial, device]));
     if (devices.length) {
-      const fields = devices.flatMap(({ serial, model }) => [
-        serial,
-        JSON.stringify({ model, lastSeen: now }),
-      ]);
+      const fields = devices.flatMap((device) => {
+        const prior: Partial<Seen> = existing[device.serial]
+          ? JSON.parse(existing[device.serial]!)
+          : {};
+        const record: Seen = {
+          model: device.model || prior.model || "",
+          name: device.name || prior.name || "",
+          android: device.android || prior.android || "",
+          battery: device.battery ?? null,
+          tempC: device.tempC ?? null,
+          problem:
+            device.problem !== undefined
+              ? device.problem
+              : device.state === "device"
+                ? null
+                : device.state,
+          lastSeen: now,
+        };
+        return [device.serial, JSON.stringify(record)];
+      });
       await this.send("HSET", [key, ...fields]);
     }
-    const seen = await this.send<Record<string, string>>("HGETALL", [key]);
+    const seen = devices.length
+      ? await this.send<Record<string, string>>("HGETALL", [key])
+      : existing;
     const serials = Object.keys(seen).sort();
     const leases = serials.length
       ? await this.send<(string | null)[]>(
@@ -219,9 +245,29 @@ export class Store {
       : [];
     const phones = serials.map((serial, index) => {
       const info: Seen = JSON.parse(seen[serial]!);
-      const state = live.get(serial) ?? "disconnected";
+      const current = live.get(serial);
+      const state = current?.state ?? "disconnected";
+      const problem = current
+        ? current.problem !== undefined
+          ? current.problem
+          : state === "device"
+            ? null
+            : state
+        : "disconnected";
       const lease: Lease | null = leases[index] ? JSON.parse(leases[index]!) : null;
-      return { serial, ...info, state, healthy: state === "device", lease };
+      return {
+        serial,
+        name: info.name ?? "",
+        model: info.model,
+        android: info.android ?? "",
+        battery: current ? (info.battery ?? null) : null,
+        tempC: current ? (info.tempC ?? null) : null,
+        lastSeen: info.lastSeen,
+        state,
+        problem,
+        healthy: state === "device" && problem === null,
+        lease,
+      };
     });
     const active = phones.filter((p) => p.healthy).length;
     const busy = phones.filter((p) => p.healthy && p.lease).length;
@@ -278,7 +324,7 @@ export class Store {
       const message = error instanceof Error ? error.message : "";
       // Driver diagnostics may contain the text supplied to a field.
       const reason =
-        /^(ambiguous|not_found|not_reached|target_moved|device_not_ready|device_busy|operation_lock_lost|not_leased|leased_by_another_owner|redis_unavailable|invalid_package|invalid_key)$/.test(
+        /^(ambiguous|not_found|not_reached|target_moved|device_not_ready|device_busy|operation_lock_lost|not_leased|leased_by_another_owner|redis_unavailable|invalid_package|invalid_key|invalid_meta|invalid_remote_path|local_file_not_found)$/.test(
           message,
         )
           ? message

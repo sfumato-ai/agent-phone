@@ -1,6 +1,10 @@
 import { afterEach, expect, mock, spyOn, test } from "bun:test";
-import { Android } from "../src/android";
+import { mkdtemp, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { Android, diagnose, listDevices, parseFacts, resolveKey } from "../src/android";
 import { UiAutomator } from "../src/uiautomator";
+import { startFakeAdb } from "./fake-adb";
 
 const screen = `<hierarchy>
   <node text="Café &amp; .." bounds="[2,4][12,16]" resource-id="demo:id/name"
@@ -81,4 +85,144 @@ test("wait succeeds when a matching control appears in a later hierarchy", async
   });
   expect(scans).toBe(2);
   expect(beforeInput).not.toHaveBeenCalled();
+});
+
+test("parseFacts and diagnose extract Settings device_name, battery, temperature, and health problems", () => {
+  const sample = [
+    "1",
+    "15",
+    "device_name: Lab Pixel",
+    "Current Battery Service state:",
+    "  level: 84",
+    "  temperature: 312",
+  ].join("\n");
+  const facts = parseFacts(sample);
+  expect(facts).toEqual({
+    booted: true,
+    android: "15",
+    name: "Lab Pixel",
+    battery: 84,
+    tempC: 31.2,
+  });
+  expect(diagnose("device", facts)).toBeNull();
+  expect(diagnose("device", { ...facts, booted: false })).toBe("booting");
+  expect(diagnose("device", { ...facts, tempC: 46 })).toBe("hot");
+  expect(diagnose("device", { ...facts, battery: 12 })).toBe("battery_low");
+  expect(diagnose("device", null)).toBe("no_answer");
+  expect(diagnose("unauthorized", null)).toBe("unauthorized");
+});
+
+test("listDevices probes device_name, Android release, battery, and temperature over ADB", async () => {
+  const fake = await startFakeAdb();
+  const savedHost = process.env.AGENT_PHONE_ADB_HOST;
+  const savedPort = process.env.AGENT_PHONE_ADB_PORT;
+  process.env.AGENT_PHONE_ADB_HOST = "127.0.0.1";
+  process.env.AGENT_PHONE_ADB_PORT = String(fake.port);
+  try {
+    fake.rows = ["0a1b2c3d device product:j7 model:SM_J730F", "R58M9999 unauthorized"];
+    fake.shells["0a1b2c3d"] = [
+      "1",
+      "9",
+      "device_name: Galaxy J7",
+      "  level: 91",
+      "  temperature: 295",
+    ].join("\n");
+    expect(await listDevices()).toEqual([
+      {
+        serial: "0a1b2c3d",
+        state: "device",
+        model: "SM_J730F",
+        name: "Galaxy J7",
+        android: "9",
+        battery: 91,
+        tempC: 29.5,
+        problem: null,
+      },
+      {
+        serial: "R58M9999",
+        state: "unauthorized",
+        model: "",
+        name: "",
+        android: "",
+        battery: null,
+        tempC: null,
+        problem: "unauthorized",
+      },
+    ]);
+  } finally {
+    await fake.close();
+    if (savedHost === undefined) delete process.env.AGENT_PHONE_ADB_HOST;
+    else process.env.AGENT_PHONE_ADB_HOST = savedHost;
+    if (savedPort === undefined) delete process.env.AGENT_PHONE_ADB_PORT;
+    else process.env.AGENT_PHONE_ADB_PORT = savedPort;
+  }
+});
+
+test("key sends Android keycodes and optional meta bitmasks through UIAutomator", async () => {
+  expect(resolveKey("wakeup")).toBe(224);
+  expect(resolveKey("KEYCODE_SLEEP")).toBe(223);
+  expect(resolveKey("recents")).toBe(187);
+  expect(resolveKey("66")).toBe(66);
+  expect(() => resolveKey("401")).toThrow("invalid_key");
+
+  const rpc = fakeRpc(() => true);
+  await phone.drive("key", ["WAKEUP"], undefined, beforeInput);
+  await phone.drive("key", ["DEL"], undefined, beforeInput, { meta: 1 });
+  expect(rpc.mock.calls).toEqual([
+    ["pressKeyCode", [224]],
+    ["pressKeyCode", [67, 1]],
+  ]);
+  expect(beforeInput).toHaveBeenCalledTimes(2);
+});
+
+test("open --fresh force-stops first, and push/pull stream bytes over ADB sync with optional scan", async () => {
+  const fake = await startFakeAdb();
+  const folder = await mkdtemp(join(tmpdir(), "agent-phone-sync-"));
+  const savedHost = process.env.AGENT_PHONE_ADB_HOST;
+  const savedPort = process.env.AGENT_PHONE_ADB_PORT;
+  process.env.AGENT_PHONE_ADB_HOST = "127.0.0.1";
+  process.env.AGENT_PHONE_ADB_PORT = String(fake.port);
+  try {
+    const serial = "0a1b2c3d";
+    fake.shells[serial] = (cmd) => (cmd.startsWith("monkey ") ? "Events injected: 1\n" : "");
+    const dev = new Android(serial);
+    await dev.drive("open", ["com.android.settings"], undefined, beforeInput, { fresh: true });
+    expect(fake.log).toEqual([
+      `${serial} am force-stop com.android.settings`,
+      `${serial} monkey -p com.android.settings -c android.intent.category.LAUNCHER 1`,
+    ]);
+
+    const srcFile = join(folder, "reel.mp4");
+    const dstFile = join(folder, "pulled.mp4");
+    const bytes = Buffer.from("fake-mp4-content-123456");
+    await Bun.write(srcFile, bytes);
+
+    const pushed = await dev.drive(
+      "push",
+      [srcFile, "/sdcard/DCIM/reel.mp4"],
+      undefined,
+      beforeInput,
+      {
+        scan: true,
+      },
+    );
+    expect(pushed).toEqual({ path: "/sdcard/DCIM/reel.mp4", bytes: bytes.length });
+    expect(fake.log.some((entry) => entry.includes("MEDIA_SCANNER_SCAN_FILE"))).toBe(true);
+
+    const pulled = await dev.drive(
+      "pull",
+      ["/sdcard/DCIM/reel.mp4", dstFile],
+      undefined,
+      beforeInput,
+    );
+    expect(pulled).toEqual({ path: dstFile, bytes: bytes.length });
+    expect(Buffer.from(await Bun.file(dstFile).bytes())).toEqual(bytes);
+  } finally {
+    await fake.close();
+    await rm(folder, { recursive: true, force: true });
+    if (savedHost === undefined) delete process.env.AGENT_PHONE_ADB_HOST;
+    else process.env.AGENT_PHONE_ADB_HOST = savedHost;
+    if (savedPort === undefined) delete process.env.AGENT_PHONE_ADB_PORT;
+    else process.env.AGENT_PHONE_ADB_PORT = savedPort;
+  }
 });
