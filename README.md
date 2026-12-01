@@ -28,9 +28,13 @@ SERIAL=emulator-5554
 
 When Settings is in the foreground, `state` reports `com.android.settings` in `answer.app`. Use the labels and IDs from `snapshot` to choose what to tap next.
 
-## Manage devices and routines
+## Manage devices, files, watch, and routines
 
-`devices` reports how many phones are known, active, busy, and available. Each row shows the ADB state, last observation, and current lease owner and task. Run `history SERIAL` for timestamped actions, owners, reasons, and outcomes.
+`devices` reports how many phones are known, active, busy, and available. Each row includes the Settings device name, Android version, battery level, temperature, health diagnosis (`booting`, `hot`, `battery_low`, `no_answer`, or ADB state), last observation, and current lease owner and task. Run `history SERIAL` for timestamped actions, owners, reasons, and outcomes.
+
+- **Keys and app relaunch:** `key SERIAL WAKEUP|SLEEP|POWER|VOLUME_UP|VOLUME_DOWN|BACK|HOME|RECENTS|DEL|TAB|ESCAPE|0-400 [--meta N]` sends Android keycodes through UIAutomator2 (`pressKeyCode`). `open SERIAL PACKAGE --fresh` force-stops the app before launching it.
+- **File transfer:** `push SERIAL LOCAL REMOTE [--scan]` and `pull SERIAL REMOTE LOCAL` stream files over native ADB `sync:` under the device lease and lock (`--scan` broadcasts `MEDIA_SCANNER_SCAN_FILE` so Gallery indexes pushed media).
+- **Live browser watch and takeover:** `./agent-phone watch [SERIAL] [--port 8039]` starts a local viewer backed by `scrcpy-server` v3.3.1 (zero `UiAutomation` conflict with `u2.jar`). Watch live H.264 video while an agent runs, or click **Take control** to acquire the Redis lease and drive the phone at 60 Hz with touch, trackpad scroll, keyboard, and paste.
 
 A routine is a JSON array of CLI steps. The [Settings example](routines/check-settings.json) opens Settings, waits for its search control, and reads the foreground app. Start on the main Settings screen. Android can reopen the last Settings page. Use a control ID from your device when adapting the example.
 
