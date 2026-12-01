@@ -1,13 +1,8 @@
 import { resolve } from "node:path";
 import { SaxesParser } from "saxes";
-import {
-  AdbError,
-  devices as adbDevices,
-  pull as adbPull,
-  push as adbPush,
-  shell as adbShell,
-  validateRemotePath,
-} from "./adb";
+import * as adb from "./adb";
+import { AdbError } from "./adb";
+import type { ActionFlags, DeviceFacts, DeviceInfo, Selector } from "./types";
 import { UiAutomator } from "./uiautomator";
 
 export const KEYS: Record<string, number> = {
@@ -64,26 +59,6 @@ const FACTS_SCRIPT = [
 const BATTERY_LOW = 15;
 const HOT_C = 45;
 
-export type DeviceInfo = {
-  serial: string;
-  state: string;
-  model: string;
-  name?: string;
-  android?: string;
-  battery?: number | null;
-  tempC?: number | null;
-  problem?: string | null;
-};
-
-export type DeviceFacts = {
-  booted: boolean;
-  android: string;
-  name: string;
-  battery: number | null;
-  tempC: number | null;
-};
-
-export type Selector = { text?: string; id?: string };
 type Control = {
   text: string;
   desc: string;
@@ -121,7 +96,7 @@ export function parseFacts(text: string): DeviceFacts {
 
 async function askFacts(serial: string): Promise<DeviceFacts | null> {
   try {
-    return parseFacts((await adbShell(serial, FACTS_SCRIPT, 3_000)).output);
+    return parseFacts((await adb.shell(serial, FACTS_SCRIPT, 3_000)).output);
   } catch (error) {
     if (error instanceof AdbError) return null;
     throw error;
@@ -129,7 +104,7 @@ async function askFacts(serial: string): Promise<DeviceFacts | null> {
 }
 
 export async function listDevices(probe = true): Promise<DeviceInfo[]> {
-  const listed = await adbDevices();
+  const listed = await adb.devices();
   if (!probe) return listed;
   return Promise.all(
     listed.map(async ({ serial, state, model }): Promise<DeviceInfo> => {
@@ -251,17 +226,17 @@ export class Android {
     words: string[],
     selector: Selector | undefined,
     beforeInput: () => Promise<void>,
-    flags: { fresh?: boolean; meta?: number; scan?: boolean } = {},
+    flags: ActionFlags = {},
   ): Promise<unknown> {
     if (command === "open") {
       const pkg = words[0] ?? "";
       if (!/^[a-zA-Z]\w*(\.\w+)+$/.test(pkg)) throw new Error("invalid_package");
       await beforeInput();
       if (flags.fresh) {
-        const stopped = await adbShell(this.serial, `am force-stop ${pkg}`);
+        const stopped = await adb.shell(this.serial, `am force-stop ${pkg}`);
         if (stopped.exit !== 0) throw new Error(stopped.output.trim() || "ADB command failed");
       }
-      const { output, exit } = await adbShell(
+      const { output, exit } = await adb.shell(
         this.serial,
         `monkey -p ${pkg} -c android.intent.category.LAUNCHER 1`,
       );
@@ -283,14 +258,14 @@ export class Android {
     if (command === "push") {
       const localPath = resolve(words[0] ?? "");
       const remotePath = words[1] ?? "";
-      validateRemotePath(remotePath);
+      adb.validateRemotePath(remotePath);
       const file = Bun.file(localPath);
       if (!(await file.exists())) throw new Error("local_file_not_found");
       const bytes = await file.bytes();
       await beforeInput();
-      await adbPush(this.serial, bytes, remotePath);
+      await adb.push(this.serial, bytes, remotePath);
       if (flags.scan) {
-        await adbShell(
+        await adb.shell(
           this.serial,
           `am broadcast -a android.intent.action.MEDIA_SCANNER_SCAN_FILE -d ${shellQuote(`file://${remotePath}`)}`,
         );
@@ -300,9 +275,9 @@ export class Android {
     if (command === "pull") {
       const remotePath = words[0] ?? "";
       const localPath = resolve(words[1] ?? "");
-      validateRemotePath(remotePath);
+      adb.validateRemotePath(remotePath);
       await beforeInput();
-      const bytes = await adbPull(this.serial, remotePath);
+      const bytes = await adb.pull(this.serial, remotePath);
       const written = await Bun.write(localPath, bytes);
       return { path: localPath, bytes: written };
     }
@@ -313,14 +288,14 @@ export class Android {
       const cmd =
         command === "swipe" ? `input swipe ${words.join(" ")} 300` : `input tap ${words.join(" ")}`;
       await beforeInput();
-      const { output, exit } = await adbShell(this.serial, cmd);
+      const { output, exit } = await adb.shell(this.serial, cmd);
       if (exit !== 0) throw new Error(output.trim() || "ADB command failed");
       return null;
     }
     if (command === "state") {
       const [info, ime] = await Promise.all([
         this.helper.call<{ screenOn: boolean; currentPackageName: string }>("deviceInfo"),
-        adbShell(this.serial, "dumpsys input_method"),
+        adb.shell(this.serial, "dumpsys input_method"),
       ]);
       const shown = /\b(?:mInputShown|inputShown)=(true|false)/.exec(ime.output)?.[1];
       return {

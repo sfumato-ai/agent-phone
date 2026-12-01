@@ -119,10 +119,7 @@ test("listDevices probes device_name, Android release, battery, and temperature 
   process.env.AGENT_PHONE_ADB_HOST = "127.0.0.1";
   process.env.AGENT_PHONE_ADB_PORT = String(fake.port);
   try {
-    fake.rows = [
-      "0a1b2c3d device product:j7 model:SM_J730F",
-      "R58M9999 unauthorized",
-    ];
+    fake.rows = ["0a1b2c3d device product:j7 model:SM_J730F", "R58M9999 unauthorized"];
     fake.shells["0a1b2c3d"] = [
       "1",
       "9",
@@ -187,8 +184,7 @@ test("open --fresh force-stops first, and push/pull stream bytes over ADB sync w
   process.env.AGENT_PHONE_ADB_PORT = String(fake.port);
   try {
     const serial = "0a1b2c3d";
-    fake.shells[serial] = (cmd) =>
-      cmd.startsWith("monkey ") ? "Events injected: 1\n" : "";
+    fake.shells[serial] = (cmd) => (cmd.startsWith("monkey ") ? "Events injected: 1\n" : "");
     const dev = new Android(serial);
     await dev.drive("open", ["com.android.settings"], undefined, beforeInput, { fresh: true });
     expect(fake.log).toEqual([
@@ -201,13 +197,24 @@ test("open --fresh force-stops first, and push/pull stream bytes over ADB sync w
     const bytes = Buffer.from("fake-mp4-content-123456");
     await Bun.write(srcFile, bytes);
 
-    const pushed = await dev.drive("push", [srcFile, "/sdcard/DCIM/reel.mp4"], undefined, beforeInput, {
-      scan: true,
-    });
+    const pushed = await dev.drive(
+      "push",
+      [srcFile, "/sdcard/DCIM/reel.mp4"],
+      undefined,
+      beforeInput,
+      {
+        scan: true,
+      },
+    );
     expect(pushed).toEqual({ path: "/sdcard/DCIM/reel.mp4", bytes: bytes.length });
     expect(fake.log.some((entry) => entry.includes("MEDIA_SCANNER_SCAN_FILE"))).toBe(true);
 
-    const pulled = await dev.drive("pull", ["/sdcard/DCIM/reel.mp4", dstFile], undefined, beforeInput);
+    const pulled = await dev.drive(
+      "pull",
+      ["/sdcard/DCIM/reel.mp4", dstFile],
+      undefined,
+      beforeInput,
+    );
     expect(pulled).toEqual({ path: dstFile, bytes: bytes.length });
     expect(Buffer.from(await Bun.file(dstFile).bytes())).toEqual(bytes);
   } finally {

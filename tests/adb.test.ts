@@ -1,5 +1,7 @@
 import { afterAll, beforeAll, beforeEach, expect, test } from "bun:test";
-import { AdbError, devices, openStream, pull, push, send, shell, validateRemotePath } from "../src/adb";
+import * as adb from "../src/adb";
+import { AdbError } from "../src/adb";
+import * as env from "../src/env";
 import { UiAutomator } from "../src/uiautomator";
 import { type FakeAdb, startFakeAdb } from "./fake-adb";
 
@@ -38,7 +40,7 @@ test("devices() parses ready, unauthorized, offline, and no permissions rows", a
     "emulator-5554     offline",
     "bad0001           no permissions (user in plugdev group)",
   ];
-  expect(await devices()).toEqual([
+  expect(await adb.devices()).toEqual([
     { serial: SERIAL, state: "device", model: "SM_J730F" },
     { serial: "R58M1234567", state: "unauthorized", model: "" },
     { serial: "emulator-5554", state: "offline", model: "" },
@@ -48,7 +50,7 @@ test("devices() parses ready, unauthorized, offline, and no permissions rows", a
 
 test("shell() returns stdout, stderr, exit code, and preserves Unicode", async () => {
   fake.shells[SERIAL] = (cmd) => ({ stdout: `ok:${cmd}`, stderr: "warn", exit: 7 });
-  expect(await shell(SERIAL, "echo Café 🌅")).toEqual({
+  expect(await adb.shell(SERIAL, "echo Café 🌅")).toEqual({
     output: "ok:echo Café 🌅warn",
     exit: 7,
   });
@@ -56,9 +58,9 @@ test("shell() returns stdout, stderr, exit code, and preserves Unicode", async (
 
 test("send() distinguishes refused service (sent=false) from accepted timeout (sent=true)", async () => {
   fake.shells[SERIAL] = "";
-  const refused = await send(SERIAL, 9008, Buffer.from("GET /ping HTTP/1.0\r\n\r\n")).catch(
-    (err: unknown) => err,
-  );
+  const refused = await adb
+    .send(SERIAL, 9008, Buffer.from("GET /ping HTTP/1.0\r\n\r\n"))
+    .catch((err: unknown) => err);
   expect(refused).toBeInstanceOf(AdbError);
   expect((refused as AdbError).sent).toBe(false);
 
@@ -66,9 +68,9 @@ test("send() distinguishes refused service (sent=false) from accepted timeout (s
     await Bun.sleep(150);
     return "HTTP/1.0 200 OK\r\n\r\npong";
   };
-  const late = await send(SERIAL, 9008, Buffer.from("GET /ping HTTP/1.0\r\n\r\n"), 40).catch(
-    (err: unknown) => err,
-  );
+  const late = await adb
+    .send(SERIAL, 9008, Buffer.from("GET /ping HTTP/1.0\r\n\r\n"), 40)
+    .catch((err: unknown) => err);
   expect(late).toBeInstanceOf(AdbError);
   expect((late as AdbError).sent).toBe(true);
   expect((late as AdbError).late).toBe(true);
@@ -77,16 +79,16 @@ test("send() distinguishes refused service (sent=false) from accepted timeout (s
 test("push() and pull() round-trip a 256 KiB payload and reject invalid paths", async () => {
   fake.shells[SERIAL] = "";
   const payload = Buffer.alloc(256 * 1024, 0x5a);
-  await push(SERIAL, payload, "/sdcard/Download/demo.bin");
+  await adb.push(SERIAL, payload, "/sdcard/Download/demo.bin");
   expect(fake.files[SERIAL]?.["/sdcard/Download/demo.bin"]?.mode).toBe(0o100644);
-  expect(await pull(SERIAL, "/sdcard/Download/demo.bin")).toEqual(payload);
+  expect(await adb.pull(SERIAL, "/sdcard/Download/demo.bin")).toEqual(payload);
 
-  const missing = await pull(SERIAL, "/sdcard/missing.bin").catch((err: unknown) => err);
+  const missing = await adb.pull(SERIAL, "/sdcard/missing.bin").catch((err: unknown) => err);
   expect(missing).toBeInstanceOf(AdbError);
   expect((missing as AdbError).said).toContain("No such file");
 
-  expect(() => validateRemotePath("relative/path")).toThrow("invalid_remote_path");
-  expect(() => validateRemotePath("/sdcard/\nnewline")).toThrow("invalid_remote_path");
+  expect(() => adb.validateRemotePath("relative/path")).toThrow("invalid_remote_path");
+  expect(() => adb.validateRemotePath("/sdcard/\nnewline")).toThrow("invalid_remote_path");
 });
 
 test("openStream() streams bytes past handshake deadline and closes cleanly", async () => {
@@ -97,15 +99,27 @@ test("openStream() streams bytes past handshake deadline and closes cleanly", as
     socket.write(Buffer.from("world"));
     socket.end();
   };
-  const stream = await openStream(SERIAL, "localabstract:scrcpy_1234", 40);
+  const stream = await adb.openStream(SERIAL, "localabstract:scrcpy_1234", 40);
   expect((await stream.read(5)).toString()).toBe("hello");
   expect((await stream.read(5)).toString()).toBe("world");
   stream.close();
 });
 
+test("env helpers fail loud on invalid numeric configuration", () => {
+  const prevFps = process.env.AGENT_PHONE_MIRROR_FPS;
+  try {
+    process.env.AGENT_PHONE_MIRROR_FPS = "999";
+    expect(() => env.mirrorFps()).toThrow("Invalid AGENT_PHONE_MIRROR_FPS");
+  } finally {
+    if (prevFps === undefined) delete process.env.AGENT_PHONE_MIRROR_FPS;
+    else process.env.AGENT_PHONE_MIRROR_FPS = prevFps;
+  }
+});
+
 test("UiAutomator calls JSON-RPC directly over ADB tcp:9008 without port forwards", async () => {
   const digest = "87c8ac9505970d42aa5922baa90114808fda6f47f9e5fbd4caa0f621c2c8d30d";
-  fake.shells[SERIAL] = (cmd) => (cmd.includes("sha256sum") ? `${digest}  /data/local/tmp/u2.jar\n` : "");
+  fake.shells[SERIAL] = (cmd) =>
+    cmd.includes("sha256sum") ? `${digest}  /data/local/tmp/u2.jar\n` : "";
   const bodies: string[] = [];
   fake.streams[SERIAL] = (request) => {
     const text = request.toString("utf8");

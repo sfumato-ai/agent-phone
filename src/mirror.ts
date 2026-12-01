@@ -1,7 +1,10 @@
 import { mkdir, rename, rm, writeFile } from "node:fs/promises";
 import { homedir } from "node:os";
 import { join } from "node:path";
-import { AdbError, type AdbStream, openStream, push, shell } from "./adb";
+import * as adb from "./adb";
+import { AdbError } from "./adb";
+import * as env from "./env";
+import type { AdbStream, MirrorEvent, MirrorInput, MirrorPacket } from "./types";
 
 const SCRCPY_VERSION = "3.3.1";
 const SCRCPY_SHA256 = "a0f70b20aa4998fbf658c94118cd6c8dab6abbb0647a3bdab344d70bc1ebcbb8";
@@ -23,50 +26,6 @@ const TOUCH_ACTION = { down: 0, up: 1, move: 2, cancel: 3 } as const;
 const KEY_ACTION = { down: 0, up: 1 } as const;
 
 const textEncoder = new TextEncoder();
-
-export type MirrorInput =
-  | {
-      kind: "touch";
-      action: "down" | "move" | "up" | "cancel";
-      x: number;
-      y: number;
-      width: number;
-      height: number;
-    }
-  | {
-      kind: "scroll";
-      x: number;
-      y: number;
-      width: number;
-      height: number;
-      hScroll: number;
-      vScroll: number;
-    }
-  | {
-      kind: "key";
-      action: "down" | "up";
-      keycode: number;
-      meta: number;
-      repeat?: number;
-    }
-  | { kind: "text"; text: string }
-  | { kind: "paste"; text: string };
-
-export type MirrorPacket =
-  | {
-      kind: "meta";
-      codec: "h264";
-      width: number;
-      height: number;
-      deviceWidth: number;
-      deviceHeight: number;
-    }
-  | { kind: "frame"; header: Uint8Array; payload: Uint8Array; config: boolean; keyframe: boolean };
-
-export type MirrorEvent =
-  | MirrorPacket
-  | { kind: "error"; type: string; message: string }
-  | { kind: "closed"; reason: string };
 
 type MetaPacket = Extract<MirrorPacket, { kind: "meta" }>;
 type FramePacket = Extract<MirrorPacket, { kind: "frame" }>;
@@ -90,14 +49,7 @@ const hubs = new Map<string, MirrorHub>();
 
 const clamp = (value: number, min: number, max: number) => Math.min(max, Math.max(min, value));
 
-function intEnv(name: string, fallback: number, min: number, max: number): number {
-  const raw = process.env[name]?.trim();
-  if (!raw) return fallback;
-  const parsed = Number(raw);
-  return Number.isInteger(parsed) && parsed >= min && parsed <= max ? parsed : fallback;
-}
-
-export function encodeControlMessage(input: MirrorInput): Uint8Array<ArrayBuffer> {
+export function encodeControl(input: MirrorInput): Uint8Array<ArrayBuffer> {
   switch (input.kind) {
     case "touch": {
       const buf = new Uint8Array(32);
@@ -166,18 +118,18 @@ export function encodeControlMessage(input: MirrorInput): Uint8Array<ArrayBuffer
   }
 }
 
-export function sendMirrorInput(serial: string, input: MirrorInput): boolean {
+export function sendInput(serial: string, input: MirrorInput): boolean {
   const hub = hubs.get(serial);
   if (hub?.state.phase !== "streaming") return false;
-  hub.state.control.write(encodeControlMessage(input));
+  hub.state.control.write(encodeControl(input));
   return true;
 }
 
-export function activeMirrors(): number {
+export function activeCount(): number {
   return hubs.size;
 }
 
-export function subscribeMirror(serial: string, onEvent: Subscriber): () => void {
+export function subscribe(serial: string, onEvent: Subscriber): () => void {
   let hub = hubs.get(serial);
   if (!hub || hub.state.phase === "closed") {
     hub = { state: { phase: "starting" }, subscribers: new Set() };
@@ -200,7 +152,7 @@ export function subscribeMirror(serial: string, onEvent: Subscriber): () => void
   };
 }
 
-export function stopMirrors(): void {
+export function stopAll(): void {
   for (const [serial, hub] of [...hubs.entries()]) {
     const listeners = [...hub.subscribers];
     hub.subscribers.clear();
@@ -242,7 +194,7 @@ function closeHub(serial: string, hub: MirrorHub): void {
 }
 
 async function loadJar(): Promise<{ bytes: Buffer; sha1: string }> {
-  const override = process.env.AGENT_PHONE_SCRCPY_JAR?.trim();
+  const override = env.scrcpyJar();
   const key = override || `default:${SCRCPY_VERSION}`;
   if (cached?.key === key) return cached;
 
@@ -307,9 +259,9 @@ function randomScid(): string {
 // (-fstack-protector) if app_process args exceed it. Omit scrcpy defaults (video_codec=h264,
 // control=true, send_codec_meta=true, send_frame_meta=true) to stay well under 256 bytes.
 export function buildStartCommand(scid: string): string {
-  const maxSize = intEnv("AGENT_PHONE_MIRROR_SIZE", 1080, 240, 2160);
-  const maxFps = intEnv("AGENT_PHONE_MIRROR_FPS", 60, 1, 60);
-  const bitrate = intEnv("AGENT_PHONE_MIRROR_BITRATE", 4_000_000, 100_000, 20_000_000);
+  const maxSize = env.mirrorSize();
+  const maxFps = env.mirrorFps();
+  const bitrate = env.mirrorBitrate();
   const args = [
     `CLASSPATH=${DEVICE_JAR}`,
     "nohup app_process / com.genymobile.scrcpy.Server",
@@ -340,7 +292,7 @@ async function connectStream(
   const deadline = Date.now() + CONNECT_TIMEOUT_MS;
   while (!isClosed(hub)) {
     try {
-      const stream = await openStream(serial, service);
+      const stream = await adb.openStream(serial, service);
       if (isClosed(hub)) {
         stream.close();
         return null;
@@ -401,18 +353,18 @@ async function runHub(serial: string, hub: MirrorHub): Promise<void> {
     if (isClosed(hub)) return;
 
     const [{ output }, wmSizeRes] = await Promise.all([
-      shell(serial, `sha1sum ${DEVICE_JAR}`, 5_000),
-      shell(serial, "wm size", 5_000).catch(() => ({ output: "", exit: 1 })),
+      adb.shell(serial, `sha1sum ${DEVICE_JAR}`, 5_000),
+      adb.shell(serial, "wm size", 5_000).catch(() => ({ output: "", exit: 1 })),
     ]);
     if (isClosed(hub)) return;
     const wmSize = wmSizeRes.exit === 0 ? parseWmSize(wmSizeRes.output) : null;
     if (output.trim().split(/\s+/)[0] !== loaded.sha1) {
-      await push(serial, loaded.bytes, DEVICE_JAR);
+      await adb.push(serial, loaded.bytes, DEVICE_JAR);
     }
     if (isClosed(hub)) return;
 
     const scid = randomScid();
-    await shell(serial, buildStartCommand(scid), 5_000);
+    await adb.shell(serial, buildStartCommand(scid), 5_000);
     if (isClosed(hub)) return;
 
     const stream = await connectStream(serial, scid, hub);
@@ -440,7 +392,9 @@ async function runHub(serial: string, hub: MirrorHub): Promise<void> {
     const width = codecMeta.readUInt32BE(4);
     const height = codecMeta.readUInt32BE(8);
     if (codecId !== H264_CODEC_ID || width === 0 || height === 0) {
-      throw new Error(`Unexpected scrcpy codec header: 0x${codecId.toString(16)} (${width}x${height}).`);
+      throw new Error(
+        `Unexpected scrcpy codec header: 0x${codecId.toString(16)} (${width}x${height}).`,
+      );
     }
     let deviceWidth = width;
     let deviceHeight = height;

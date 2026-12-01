@@ -1,0 +1,9 @@
+{
+  "files": {
+    "includes": ["src/**", "tests/**", "web/**", "!web/tokens.css", "!web/*.svg", "*.json"]
+  },
+  "formatter": {
+    "indentStyle": "space",
+    "lineWidth": 100
+  }
+}

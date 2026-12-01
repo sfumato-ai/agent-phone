@@ -1,6 +1,6 @@
 #!/usr/bin/env bun
 import { parseArgs } from "node:util";
-import { validateRemotePath } from "./adb";
+import * as adb from "./adb";
 import { resolveKey } from "./android";
 import { execute } from "./manager";
 import { startWatchServer } from "./watch";
@@ -38,10 +38,17 @@ async function call(args: string[], input?: string): Promise<string> {
   return JSON.stringify(result) + "\n";
 }
 
-export function plan(argv: string[], routine?: string): string[] {
-  let parsed;
+function parseSafe<T>(fn: () => T): T {
   try {
-    parsed = parseArgs({
+    return fn();
+  } catch (error) {
+    throw new UsageError(String(error));
+  }
+}
+
+export function plan(argv: string[], routine?: string): string[] {
+  const parsed = parseSafe(() =>
+    parseArgs({
       args: argv,
       allowPositionals: true,
       options: {
@@ -52,10 +59,8 @@ export function plan(argv: string[], routine?: string): string[] {
         scan: { type: "boolean" },
         local: { type: "boolean" }, // Accepted by existing USB and emulator scripts.
       },
-    });
-  } catch (error) {
-    throw new UsageError(String(error));
-  }
+    }),
+  );
   const { why: given, id, meta, fresh, scan } = parsed.values;
   const [command, serial, ...words] = parsed.positionals;
   const noExtra = meta === undefined && !fresh && !scan;
@@ -150,7 +155,7 @@ function actionArgs(
     case "push":
       if (words.length === 2 && first && words[1] && noId && noMeta && !fresh) {
         try {
-          validateRemotePath(words[1]);
+          adb.validateRemotePath(words[1]);
         } catch {
           throw new UsageError("Remote path must be an absolute path without control characters.");
         }
@@ -160,7 +165,7 @@ function actionArgs(
     case "pull":
       if (words.length === 2 && first && words[1] && noId && noExtra) {
         try {
-          validateRemotePath(first);
+          adb.validateRemotePath(first);
         } catch {
           throw new UsageError("Remote path must be an absolute path without control characters.");
         }
@@ -189,19 +194,16 @@ function actionArgs(
 }
 
 async function runWatch(argv: string[]): Promise<void> {
-  let parsed;
-  try {
-    parsed = parseArgs({
+  const parsed = parseSafe(() =>
+    parseArgs({
       args: argv,
       allowPositionals: true,
       options: {
         port: { type: "string" },
         host: { type: "string" },
       },
-    });
-  } catch (error) {
-    throw new UsageError(String(error));
-  }
+    }),
+  );
   if (parsed.positionals.length > 1) throw new UsageError(help);
   const serial = parsed.positionals[0];
   if (serial !== undefined && (!/^[\w.:-]{1,64}$/.test(serial) || serial.startsWith("-"))) {

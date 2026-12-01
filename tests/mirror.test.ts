@@ -3,16 +3,8 @@ import { mkdtemp, rm } from "node:fs/promises";
 import type { Socket } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import {
-  activeMirrors,
-  buildStartCommand,
-  encodeControlMessage,
-  type MirrorEvent,
-  parseWmSize,
-  sendMirrorInput,
-  stopMirrors,
-  subscribeMirror,
-} from "../src/mirror";
+import * as mirror from "../src/mirror";
+import type { MirrorEvent } from "../src/types";
 import { type FakeAdb, startFakeAdb } from "./fake-adb";
 
 const SERIAL = "0a1b2c3d4e5f6a7b";
@@ -72,7 +64,7 @@ beforeAll(async () => {
 });
 
 afterAll(async () => {
-  stopMirrors();
+  mirror.stopAll();
   await fake.close();
   await rm(dir, { recursive: true, force: true });
   if (savedEnv.host === undefined) delete process.env.AGENT_PHONE_ADB_HOST;
@@ -93,11 +85,11 @@ beforeEach(() => {
 });
 
 afterEach(() => {
-  stopMirrors();
+  mirror.stopAll();
 });
 
 test("buildStartCommand keeps app_process cmdline strictly under Samsung's 256-byte limit", () => {
-  const full = buildStartCommand("1234abcd");
+  const full = mirror.buildStartCommand("1234abcd");
   const appProcessStart = full.indexOf("app_process");
   const redirStart = full.indexOf(" </dev/null");
   const argvBytes = Buffer.byteLength(full.slice(appProcessStart, redirStart));
@@ -105,15 +97,15 @@ test("buildStartCommand keeps app_process cmdline strictly under Samsung's 256-b
 });
 
 test("parseWmSize prefers Override size over Physical size", () => {
-  expect(parseWmSize("Physical size: 1080x2340\n")).toEqual({ width: 1080, height: 2340 });
-  expect(parseWmSize("Physical size: 1080x2340\nOverride size: 720x1560\n")).toEqual({
+  expect(mirror.parseWmSize("Physical size: 1080x2340\n")).toEqual({ width: 1080, height: 2340 });
+  expect(mirror.parseWmSize("Physical size: 1080x2340\nOverride size: 720x1560\n")).toEqual({
     width: 720,
     height: 1560,
   });
 });
 
-test("encodeControlMessage produces exact scrcpy v3.3.1 binary layouts", () => {
-  const touch = encodeControlMessage({
+test("encodeControl produces exact scrcpy v3.3.1 binary layouts", () => {
+  const touch = mirror.encodeControl({
     kind: "touch",
     action: "down",
     x: 120,
@@ -130,7 +122,7 @@ test("encodeControlMessage produces exact scrcpy v3.3.1 binary layouts", () => {
   expect(tv.getInt32(14, false)).toBe(450);
   expect(tv.getUint16(22, false)).toBe(0xffff);
 
-  const scroll = encodeControlMessage({
+  const scroll = mirror.encodeControl({
     kind: "scroll",
     x: 540,
     y: 960,
@@ -142,19 +134,18 @@ test("encodeControlMessage produces exact scrcpy v3.3.1 binary layouts", () => {
   expect(scroll.byteLength).toBe(21);
   expect(new DataView(scroll.buffer).getUint8(0)).toBe(3);
 
-  const key = encodeControlMessage({ kind: "key", action: "down", keycode: 4, meta: 0 });
+  const key = mirror.encodeControl({ kind: "key", action: "down", keycode: 4, meta: 0 });
   expect(key.byteLength).toBe(14);
   expect(new DataView(key.buffer).getInt32(2, false)).toBe(4);
 
-  const paste = encodeControlMessage({ kind: "paste", text: "Café 🌅" });
+  const paste = mirror.encodeControl({ kind: "paste", text: "Café 🌅" });
   const utf8Len = Buffer.byteLength("Café 🌅");
   expect(paste.byteLength).toBe(14 + utf8Len);
   expect(new DataView(paste.buffer).getUint8(9)).toBe(1);
 });
 
-test("subscribeMirror shares one hub across viewers, replays config+keyframe, forwards control, and auto-stops", async () => {
-  fake.shells[SERIAL] = (cmd) =>
-    cmd === "wm size" ? "Physical size: 1080x1920\n" : "";
+test("subscribe shares one hub across viewers, replays config+keyframe, forwards control, and auto-stops", async () => {
+  fake.shells[SERIAL] = (cmd) => (cmd === "wm size" ? "Physical size: 1080x1920\n" : "");
 
   const controlReceived: Buffer[] = [];
   const configPayload = Buffer.from([0x00, 0x00, 0x00, 0x01, 0x67, 0x64]);
@@ -172,7 +163,7 @@ test("subscribeMirror shares one hub across viewers, replays config+keyframe, fo
   );
 
   const viewer1: MirrorEvent[] = [];
-  const unsub1 = subscribeMirror(SERIAL, (event) => viewer1.push(event));
+  const unsub1 = mirror.subscribe(SERIAL, (event) => viewer1.push(event));
   await waitFor(() => viewer1.length >= 3);
 
   expect(viewer1[0]).toEqual({
@@ -186,12 +177,12 @@ test("subscribeMirror shares one hub across viewers, replays config+keyframe, fo
 
   // Second viewer joins and receives cached meta + config + keyframe immediately.
   const viewer2: MirrorEvent[] = [];
-  const unsub2 = subscribeMirror(SERIAL, (event) => viewer2.push(event));
+  const unsub2 = mirror.subscribe(SERIAL, (event) => viewer2.push(event));
   expect(viewer2).toHaveLength(3);
-  expect(activeMirrors()).toBe(1);
+  expect(mirror.activeCount()).toBe(1);
 
   expect(
-    sendMirrorInput(SERIAL, {
+    mirror.sendInput(SERIAL, {
       kind: "touch",
       action: "down",
       x: 100,
@@ -203,7 +194,7 @@ test("subscribeMirror shares one hub across viewers, replays config+keyframe, fo
   await waitFor(() => Buffer.concat(controlReceived).length === 32);
 
   unsub1();
-  expect(activeMirrors()).toBe(1);
+  expect(mirror.activeCount()).toBe(1);
   unsub2();
-  expect(activeMirrors()).toBe(0);
+  expect(mirror.activeCount()).toBe(0);
 });

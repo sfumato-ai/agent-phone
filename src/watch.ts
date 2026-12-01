@@ -1,20 +1,19 @@
-import type { ServerWebSocket } from "bun";
 import { join } from "node:path";
-import { type DeviceInfo, listDevices } from "./android";
-import {
-  type MirrorEvent,
-  type MirrorInput,
-  sendMirrorInput,
-  stopMirrors,
-  subscribeMirror,
-} from "./mirror";
+import type { ServerWebSocket } from "bun";
+import { listDevices } from "./android";
+import * as mirror from "./mirror";
 import { Store } from "./store";
+import type { MirrorEvent, MirrorInput, WatchHandle, WatchOptions } from "./types";
 
 const WEB_DIR = join(import.meta.dir, "..", "web");
 const LEASE_CACHE_MS = 500;
 const POLL_INTERVAL_MS = 2_000;
 const MAX_PASTE_CHARS = 5_000;
 const textEncoder = new TextEncoder();
+
+function logError(event: string, error: unknown, extra: Record<string, unknown> = {}): void {
+  console.error(JSON.stringify({ event, ...extra, error: String(error) }));
+}
 
 const WEB_ASSETS: Record<string, { file: string; contentType: string }> = {
   "/": { file: "index.html", contentType: "text/html; charset=utf-8" },
@@ -39,25 +38,7 @@ type WatchSession = {
   closed: boolean;
 };
 
-export type WatchOptions = {
-  host?: string;
-  port?: number;
-  initialSerial?: string;
-  listDevices?: (probe?: boolean) => Promise<DeviceInfo[]>;
-};
-
-export type WatchHandle = {
-  url: string;
-  port: number;
-  owner: string;
-  stop: () => void;
-};
-
-function frameVideoPacket(
-  serial: string,
-  header: Uint8Array,
-  payload: Uint8Array,
-): Uint8Array {
+function frameVideoPacket(serial: string, header: Uint8Array, payload: Uint8Array): Uint8Array {
   const serialBytes = textEncoder.encode(serial);
   const out = new Uint8Array(1 + serialBytes.length + header.length + payload.length);
   out[0] = serialBytes.length;
@@ -160,7 +141,7 @@ export function startWatchServer(options: WatchOptions = {}): WatchHandle {
       const held = ws.data.activeTouches.get(serial);
       if (held) {
         ws.data.activeTouches.delete(serial);
-        sendMirrorInput(serial, { kind: "touch", action: "cancel", ...held });
+        mirror.sendInput(serial, { kind: "touch", action: "cancel", ...held });
       }
     }
   }
@@ -178,7 +159,9 @@ export function startWatchServer(options: WatchOptions = {}): WatchHandle {
       for (const ws of sockets) {
         sendJson(ws, { type: "phones", ...inv });
       }
-    } catch {}
+    } catch (error) {
+      logError("watch.phones.failed", error);
+    }
   }
 
   async function handleControl(
@@ -203,7 +186,7 @@ export function startWatchServer(options: WatchOptions = {}): WatchHandle {
         const held = ws.data.activeTouches.get(serial);
         if (held) {
           ws.data.activeTouches.delete(serial);
-          sendMirrorInput(serial, { kind: "touch", action: "cancel", ...held });
+          mirror.sendInput(serial, { kind: "touch", action: "cancel", ...held });
         }
         sendJson(ws, {
           type: "control.error",
@@ -227,14 +210,14 @@ export function startWatchServer(options: WatchOptions = {}): WatchHandle {
       }
     }
 
-    if (!sendMirrorInput(serial, input)) {
+    if (!mirror.sendInput(serial, input)) {
       sendJson(ws, { type: "control.error", serial, error: "mirror_not_streaming" });
     }
   }
 
   function startWatch(ws: ServerWebSocket<WatchSession>, serial: string): void {
     if (ws.data.watches.has(serial)) return;
-    const unsubscribe = subscribeMirror(serial, (event: MirrorEvent) => {
+    const unsubscribe = mirror.subscribe(serial, (event: MirrorEvent) => {
       if (ws.data.closed) return;
       if (event.kind === "meta") {
         sendJson(ws, {
@@ -302,8 +285,8 @@ export function startWatchServer(options: WatchOptions = {}): WatchHandle {
       }
 
       const leaseMatch = /^\/api\/phones\/([^/]+)\/lease$/.exec(url.pathname);
-      if (leaseMatch) {
-        const serial = decodeURIComponent(leaseMatch[1]!);
+      if (leaseMatch?.[1]) {
+        const serial = decodeURIComponent(leaseMatch[1]);
         try {
           if (req.method === "POST") {
             let task = "live watch";
@@ -340,8 +323,8 @@ export function startWatchServer(options: WatchOptions = {}): WatchHandle {
       }
 
       const historyMatch = /^\/api\/phones\/([^/]+)\/history$/.exec(url.pathname);
-      if (historyMatch && req.method === "GET") {
-        const serial = decodeURIComponent(historyMatch[1]!);
+      if (historyMatch?.[1] && req.method === "GET") {
+        const serial = decodeURIComponent(historyMatch[1]);
         try {
           return Response.json({ ok: true, ...(await store.history(serial)) });
         } catch (error) {
@@ -375,7 +358,7 @@ export function startWatchServer(options: WatchOptions = {}): WatchHandle {
         });
         void currentPhones(true)
           .then((inv) => sendJson(ws, { type: "phones", ...inv }))
-          .catch(() => {});
+          .catch((error) => logError("watch.phones.failed", error));
       },
       message(ws, raw) {
         let msg: Record<string, unknown>;
@@ -393,7 +376,7 @@ export function startWatchServer(options: WatchOptions = {}): WatchHandle {
         if (type === "refresh") {
           void currentPhones(true)
             .then((inv) => sendJson(ws, { type: "phones", ...inv }))
-            .catch(() => {});
+            .catch((error) => logError("watch.phones.failed", error));
           return;
         }
         const serial = typeof msg.serial === "string" ? msg.serial.trim() : "";
@@ -416,13 +399,13 @@ export function startWatchServer(options: WatchOptions = {}): WatchHandle {
         }
         ws.data.controlChain = ws.data.controlChain
           .then(() => handleControl(ws, serial, control))
-          .catch(() => {});
+          .catch((error) => logError("watch.control.failed", error, { serial }));
       },
       close(ws) {
         ws.data.closed = true;
         sockets.delete(ws);
         for (const [serial, held] of ws.data.activeTouches.entries()) {
-          sendMirrorInput(serial, { kind: "touch", action: "up", ...held });
+          mirror.sendInput(serial, { kind: "touch", action: "up", ...held });
         }
         ws.data.activeTouches.clear();
         ws.data.leaseValidUntil.clear();
@@ -446,7 +429,7 @@ export function startWatchServer(options: WatchOptions = {}): WatchHandle {
         } catch {}
       }
       sockets.clear();
-      stopMirrors();
+      mirror.stopAll();
       server.stop(true);
       store.close();
     },

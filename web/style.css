@@ -128,14 +128,14 @@ body {
   white-space: nowrap;
 }
 
-.btn:hover:not(:disabled) {
-  border-color: var(--text-muted);
-  background: var(--raised);
-}
-
 .btn:disabled {
   opacity: 0.45;
   cursor: default;
+}
+
+.btn:hover:not(:disabled) {
+  border-color: var(--text-muted);
+  background: var(--raised);
 }
 
 .btn-sm {
@@ -393,7 +393,9 @@ body {
   border-radius: 50%;
   background: rgba(238, 75, 43, 0.35);
   border: 1.5px solid var(--accent);
-  transition: opacity 160ms ease, transform 160ms ease;
+  transition:
+    opacity 160ms ease,
+    transform 160ms ease;
 }
 
 .touch-cursor-dot.is-releasing {
@@ -453,14 +455,14 @@ body {
   cursor: pointer;
 }
 
-.hw-btn:hover:not(:disabled) {
-  background: var(--raised);
-  color: var(--text);
-}
-
 .hw-btn:disabled {
   opacity: 0.4;
   cursor: default;
+}
+
+.hw-btn:hover:not(:disabled) {
+  background: var(--raised);
+  color: var(--text);
 }
 
 .hw-sep {
@@ -575,6 +577,6 @@ body {
   }
 }
 
-[hidden] {
-  display: none !important;
+html body [hidden] {
+  display: none;
 }

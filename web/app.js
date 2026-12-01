@@ -1,4 +1,4 @@
-import { parseBinaryVideoFrame, PhoneDecoder } from "./decoder.js";
+import { PhoneDecoder, parseBinaryVideoFrame } from "./decoder.js";
 import { createInputController, HARDWARE_KEYCODES } from "./input.js";
 
 const state = {
@@ -132,12 +132,22 @@ function ensureDecoder(serial) {
   let dec = state.decoders.get(serial);
   if (!dec) {
     dec = new PhoneDecoder(serial, (_serial, info) => {
-      if (state.view.mode === "focus" && state.view.serial === serial && info.width > 0 && info.height > 0) {
+      if (
+        state.view.mode === "focus" &&
+        state.view.serial === serial &&
+        info.width > 0 &&
+        info.height > 0
+      ) {
         dom.bezelScreen.style.aspectRatio = `${info.width} / ${info.height}`;
       }
       if (info.hasFrame) {
         const prev = state.videoStates.get(serial) ?? {};
-        state.videoStates.set(serial, { ...prev, phase: "streaming", width: info.width, height: info.height });
+        state.videoStates.set(serial, {
+          ...prev,
+          phase: "streaming",
+          width: info.width,
+          height: info.height,
+        });
         renderOverlays(serial);
       }
     });
@@ -249,7 +259,7 @@ function renderWall() {
 function renderFocus() {
   const serial = state.view.serial;
   const phone = serial ? state.phones.get(serial) : null;
-  dom.switcher.innerHTML = "";
+  dom.switcher.replaceChildren();
   for (const p of state.phones.values()) {
     const btn = document.createElement("button");
     btn.type = "button";
@@ -309,20 +319,23 @@ async function refreshHistory() {
     const data = await res.json();
     const events = Array.isArray(data.events) ? data.events.slice(0, 30) : [];
     dom.historyCount.textContent = String(events.length);
-    dom.historyList.innerHTML = "";
-    for (const ev of events) {
+    const rows = events.map((ev) => {
       const row = document.createElement("div");
       row.className = "history-row mono";
-      const time = ev.at ? new Date(ev.at * 1000).toLocaleTimeString() : "";
-      row.innerHTML = `
-        <div class="history-top">
-          <span>${ev.action ?? ""} (${ev.status ?? ""})</span>
-          <span>${time}</span>
-        </div>
-        <div class="history-why">${ev.owner ?? ""}${ev.why ? ` · ${ev.why}` : ""}</div>
-      `;
-      dom.historyList.appendChild(row);
-    }
+      const top = document.createElement("div");
+      top.className = "history-top";
+      const actionSpan = document.createElement("span");
+      actionSpan.textContent = `${ev.action ?? ""} (${ev.status ?? ""})`;
+      const timeSpan = document.createElement("span");
+      timeSpan.textContent = ev.at ? new Date(ev.at * 1000).toLocaleTimeString() : "";
+      top.append(actionSpan, timeSpan);
+      const whyDiv = document.createElement("div");
+      whyDiv.className = "history-why";
+      whyDiv.textContent = `${ev.owner ?? ""}${ev.why ? ` · ${ev.why}` : ""}`;
+      row.append(top, whyDiv);
+      return row;
+    });
+    dom.historyList.replaceChildren(...rows);
   } catch {}
 }
 
@@ -399,7 +412,12 @@ function connectWs() {
         width: msg.width,
         height: msg.height,
       });
-      if (state.view.mode === "focus" && state.view.serial === msg.serial && msg.width && msg.height) {
+      if (
+        state.view.mode === "focus" &&
+        state.view.serial === msg.serial &&
+        msg.width &&
+        msg.height
+      ) {
         dom.bezelScreen.style.aspectRatio = `${msg.width} / ${msg.height}`;
       }
       renderOverlays(msg.serial);

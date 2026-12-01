@@ -1,9 +1,9 @@
 import { afterAll, afterEach, beforeAll, beforeEach, expect, test } from "bun:test";
-import { RedisClient } from "bun";
 import { createHash } from "node:crypto";
 import { mkdtemp, rm } from "node:fs/promises";
 import { hostname, tmpdir, userInfo } from "node:os";
 import { join } from "node:path";
+import { RedisClient } from "bun";
 import { execute } from "../src/manager";
 
 const prefix = `agent-phone:${hostname()}:`;
@@ -366,16 +366,46 @@ test("inventory retains Settings device name across disconnects and flags unheal
   expect(await run(["phones"])).toMatchObject({
     counts: { known: 2, active: 1, available: 1, busy: 0 },
     phones: [
-      { serial: "one", name: "Galaxy J7", android: "9", battery: 88, tempC: 30.5, healthy: true, problem: null },
-      { serial: "two", name: "Lab A16", android: "15", battery: 10, tempC: 28.0, healthy: false, problem: "battery_low" },
+      {
+        serial: "one",
+        name: "Galaxy J7",
+        android: "9",
+        battery: 88,
+        tempC: 30.5,
+        healthy: true,
+        problem: null,
+      },
+      {
+        serial: "two",
+        name: "Lab A16",
+        android: "15",
+        battery: 10,
+        tempC: 28.0,
+        healthy: false,
+        problem: "battery_low",
+      },
     ],
   });
   online = [];
   expect(await run(["phones"])).toMatchObject({
     counts: { known: 2, active: 0, available: 0, busy: 0 },
     phones: [
-      { serial: "one", name: "Galaxy J7", state: "disconnected", problem: "disconnected", battery: null, tempC: null },
-      { serial: "two", name: "Lab A16", state: "disconnected", problem: "disconnected", battery: null, tempC: null },
+      {
+        serial: "one",
+        name: "Galaxy J7",
+        state: "disconnected",
+        problem: "disconnected",
+        battery: null,
+        tempC: null,
+      },
+      {
+        serial: "two",
+        name: "Lab A16",
+        state: "disconnected",
+        problem: "disconnected",
+        battery: null,
+        tempC: null,
+      },
     ],
   });
 });

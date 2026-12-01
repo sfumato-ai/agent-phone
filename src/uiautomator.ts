@@ -1,7 +1,8 @@
 import { mkdir, rename, rm, writeFile } from "node:fs/promises";
 import { homedir } from "node:os";
 import { join } from "node:path";
-import { type AdbStream, openStream, push, send, shell } from "./adb";
+import * as adb from "./adb";
+import type { AdbStream } from "./types";
 
 const version = "0.4.1";
 const digest = "87c8ac9505970d42aa5922baa90114808fda6f47f9e5fbd4caa0f621c2c8d30d";
@@ -51,7 +52,7 @@ export class UiAutomator {
 
   private async alive(): Promise<boolean> {
     try {
-      const raw = await send(
+      const raw = await adb.send(
         this.serial,
         helperPort,
         Buffer.from("GET /ping HTTP/1.0\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n"),
@@ -67,7 +68,7 @@ export class UiAutomator {
   private async start(): Promise<void> {
     const ready = await this.alive();
     const installedDigest = async () => {
-      const { output, exit } = await shell(
+      const { output, exit } = await adb.shell(
         this.serial,
         `if test -f ${deviceJar}; then toybox sha256sum ${deviceJar}; fi`,
         10_000,
@@ -78,7 +79,7 @@ export class UiAutomator {
     if ((await installedDigest()) !== digest) {
       if (ready) throw new Error("Another UIAutomator version is running on this device.");
       const bytes = await cachedJar();
-      await push(this.serial, bytes, deviceJar, 60_000);
+      await adb.push(this.serial, bytes, deviceJar, 60_000);
       if ((await installedDigest()) !== digest)
         throw new Error("UIAutomator device checksum mismatch.");
     }
@@ -88,7 +89,7 @@ export class UiAutomator {
     }
     // Keep the shell stream open so closing it terminates only the helper process we started.
     let closed = false;
-    const stream = await openStream(
+    const stream = await adb.openStream(
       this.serial,
       `shell,v2,raw:CLASSPATH=${deviceJar} exec app_process / com.wetest.uia2.Main -p ${helperPort}`,
       10_000,
@@ -117,8 +118,8 @@ export class UiAutomator {
     if (!this.started) await this.start();
     // Escape non-ASCII UTF-16 units as the upstream client does. Never resend an input.
     const payload = JSON.stringify({ jsonrpc: "2.0", id: 1, method, params }).replace(
-      /[^\x00-\x7f]/g,
-      (unit) => "\\u" + unit.charCodeAt(0).toString(16).padStart(4, "0"),
+      /[\u0080-\uffff]/g,
+      (unit) => `\\u${unit.charCodeAt(0).toString(16).padStart(4, "0")}`,
     );
     const bodyBytes = Buffer.from(payload, "utf8");
     const request = Buffer.concat([
@@ -127,9 +128,10 @@ export class UiAutomator {
       ),
       bodyBytes,
     ]);
-    const raw = await send(this.serial, helperPort, request, 12_000);
+    const raw = await adb.send(this.serial, helperPort, request, 12_000);
     const { status, body } = parseHttpReply(raw);
-    if (status < 200 || status >= 300) throw new Error(`Android refused ${method}: HTTP ${status}.`);
+    if (status < 200 || status >= 300)
+      throw new Error(`Android refused ${method}: HTTP ${status}.`);
     const message = JSON.parse(body) as { error?: unknown; result?: T };
     if (message.error || !("result" in message)) throw new Error(`Android refused ${method}.`);
     return message.result as T;

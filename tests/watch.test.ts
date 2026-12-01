@@ -1,11 +1,12 @@
 import { afterAll, afterEach, beforeAll, beforeEach, expect, test } from "bun:test";
-import { RedisClient } from "bun";
 import { mkdtemp, rm } from "node:fs/promises";
 import type { Socket } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { activeMirrors, encodeControlMessage, stopMirrors } from "../src/mirror";
-import { startWatchServer, type WatchHandle } from "../src/watch";
+import { RedisClient } from "bun";
+import * as mirror from "../src/mirror";
+import type { WatchHandle } from "../src/types";
+import { startWatchServer } from "../src/watch";
 import { type FakeAdb, startFakeAdb } from "./fake-adb";
 
 const SERIAL = "0a1b2c3d4e5f6a7b";
@@ -82,7 +83,8 @@ beforeAll(async () => {
     const probe = new RedisClient(`redis+unix://${redisSocket}`, { autoReconnect: false });
     try {
       if ((await probe.ping()) === "PONG") break;
-    } catch {} finally {
+    } catch {
+    } finally {
       probe.close();
     }
     await Bun.sleep(20);
@@ -98,7 +100,7 @@ beforeAll(async () => {
 
 afterAll(async () => {
   watch?.stop();
-  stopMirrors();
+  mirror.stopAll();
   redis.close();
   await fake.close();
   if (redisProc) {
@@ -139,7 +141,7 @@ beforeEach(async () => {
 afterEach(() => {
   watch?.stop();
   watch = undefined;
-  stopMirrors();
+  mirror.stopAll();
 });
 
 test("watch server serves static assets, phone inventory, lease API, video stream, and lease-gated control", async () => {
@@ -158,7 +160,15 @@ test("watch server serves static assets, phone inventory, lease API, video strea
   watch = startWatchServer({ host: "127.0.0.1", port: 0 });
   const base = `http://127.0.0.1:${watch.port}`;
 
-  for (const path of ["/", "/app.js", "/decoder.js", "/input.js", "/style.css", "/tokens.css", "/sfumato-mark.svg"]) {
+  for (const path of [
+    "/",
+    "/app.js",
+    "/decoder.js",
+    "/input.js",
+    "/style.css",
+    "/tokens.css",
+    "/sfumato-mark.svg",
+  ]) {
     const res = await fetch(`${base}${path}`);
     expect(res.status).toBe(200);
   }
@@ -235,7 +245,7 @@ test("watch server serves static assets, phone inventory, lease API, video strea
   expect(releaseRes.status).toBe(204);
 
   const expected = Buffer.concat([
-    encodeControlMessage({
+    mirror.encodeControl({
       kind: "touch",
       action: "down",
       x: 100,
@@ -243,7 +253,7 @@ test("watch server serves static assets, phone inventory, lease API, video strea
       width: 608,
       height: 1080,
     }),
-    encodeControlMessage({
+    mirror.encodeControl({
       kind: "touch",
       action: "cancel",
       x: 100,
@@ -260,5 +270,5 @@ test("watch server serves static assets, phone inventory, lease API, video strea
   expect(history.events.length).toBeGreaterThanOrEqual(2);
 
   ws.close();
-  await waitFor(() => activeMirrors() === 0);
+  await waitFor(() => mirror.activeCount() === 0);
 });

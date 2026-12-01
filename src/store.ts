@@ -1,21 +1,13 @@
-import { RedisClient } from "bun";
 import { createHash, randomUUID } from "node:crypto";
 import { readFile, rm } from "node:fs/promises";
-import { hostname, homedir, userInfo } from "node:os";
+import { hostname, userInfo } from "node:os";
 import { join } from "node:path";
+import { RedisClient } from "bun";
+import * as env from "./env";
+import type { DeviceInfo } from "./types";
 
 type Lease = { owner: string; task: string; since: number; until: number };
 type Routine = { steps: string[][]; commands: string[][] };
-export type Device = {
-  serial: string;
-  state: string;
-  model: string;
-  name?: string;
-  android?: string;
-  battery?: number | null;
-  tempC?: number | null;
-  problem?: string | null;
-};
 type Seen = {
   model: string;
   name?: string;
@@ -40,13 +32,9 @@ export class Store {
   private ready?: Promise<void>;
 
   constructor() {
-    const label = (process.env.AGENT_PHONE_OWNER ?? "").trim();
-    if ([...label].length > 80 || /[\u0000-\u001f]/.test(label)) throw new Error("invalid_owner");
+    const label = env.ownerLabel();
     this.owner = label ? `${this.user}/${label}` : this.user;
-    this.url = (process.env.AGENT_PHONE_REDIS_URL ?? "redis://127.0.0.1:6379/0").replace(
-      /^unix:/,
-      "redis+unix:",
-    );
+    this.url = env.redisUrl();
     this.db = this.client();
   }
 
@@ -77,7 +65,10 @@ export class Store {
   private async send<T>(command: string, args: string[], db = this.db): Promise<T> {
     const timeout = setTimeout(() => db.close(), 5000);
     try {
-      if (db === this.db) await (this.ready ??= this.connect(db));
+      if (db === this.db) {
+        if (!this.ready) this.ready = this.connect(db);
+        await this.ready;
+      }
       return await db.send(command, args);
     } catch {
       throw new Error("redis_unavailable");
@@ -179,8 +170,7 @@ export class Store {
   }
 
   async migrateFileLease(serial: string, locked = false): Promise<void> {
-    const root =
-      process.env.AGENT_PHONE_LOCAL_STATE ?? join(homedir(), ".agent-phone", "local-leases");
+    const root = env.localLeaseDir();
     const path = join(root, createHash("sha256").update(serial).digest("hex"));
     if (!locked) {
       if (!(await Bun.file(path).exists())) return;
@@ -215,7 +205,7 @@ export class Store {
     await rm(path);
   }
 
-  async inventory(devices: Device[]) {
+  async inventory(devices: DeviceInfo[]) {
     const key = this.prefix + "inventory";
     const now = seconds();
     const existing = await this.send<Record<string, string>>("HGETALL", [key]);
@@ -243,7 +233,9 @@ export class Store {
       });
       await this.send("HSET", [key, ...fields]);
     }
-    const seen = devices.length ? await this.send<Record<string, string>>("HGETALL", [key]) : existing;
+    const seen = devices.length
+      ? await this.send<Record<string, string>>("HGETALL", [key])
+      : existing;
     const serials = Object.keys(seen).sort();
     const leases = serials.length
       ? await this.send<(string | null)[]>(

@@ -1,34 +1,13 @@
 import { connect, type Socket } from "node:net";
+import * as env from "./env";
+import type { AdbStream, Device, ShellResult } from "./types";
 
 const DEADLINE_MS = 15_000;
 const FILE_DEADLINE_MS = 60_000;
 // adbd refuses a sync DATA packet larger than 64 KiB.
 const CHUNK = 64 * 1024;
 
-export type Device = { serial: string; state: string; model: string };
-export type ShellResult = { output: string; exit: number };
-
-export type AdbStream = {
-  read(size?: number): Promise<Buffer>;
-  write(bytes: Uint8Array | Buffer): void;
-  close(): void;
-};
-
 type Read = (size?: number) => Promise<Buffer>;
-
-function adbHost(): string {
-  return process.env.AGENT_PHONE_ADB_HOST?.trim() || "127.0.0.1";
-}
-
-function adbPort(): number {
-  const raw = process.env.AGENT_PHONE_ADB_PORT?.trim();
-  if (!raw) return 5037;
-  const port = Number(raw);
-  if (!Number.isInteger(port) || port < 1 || port > 65535) {
-    throw new AdbError(`Invalid AGENT_PHONE_ADB_PORT: ${raw}`);
-  }
-  return port;
-}
 
 export class AdbError extends Error {
   // sent: the phone's service accepted the connection, so input may have executed; never resend.
@@ -58,12 +37,12 @@ export class AdbError extends Error {
 }
 
 export function validateRemotePath(path: string): void {
-  if (
-    !path.startsWith("/") ||
-    path.length > 1024 ||
-    /[\u0000-\u001f\u007f]/.test(path)
-  ) {
+  if (!path.startsWith("/") || path.length > 1024) {
     throw new Error("invalid_remote_path");
+  }
+  for (let i = 0; i < path.length; i++) {
+    const code = path.charCodeAt(i);
+    if (code <= 0x1f || code === 0x7f) throw new Error("invalid_remote_path");
   }
 }
 
@@ -87,7 +66,7 @@ async function open<T>(
   deadlineMs: number,
   use: (read: Read, write: (bytes: Buffer) => void) => Promise<T>,
 ): Promise<T> {
-  const socket = connect(adbPort(), adbHost());
+  const socket = connect(env.adbPort(), env.adbHost());
   let sent = false;
   const timer = setTimeout(
     () => socket.destroy(new AdbError("adb did not answer in time", { sent, late: true })),
@@ -111,7 +90,7 @@ export async function openStream(
   service: string,
   handshakeDeadlineMs = 5_000,
 ): Promise<AdbStream> {
-  const socket = connect(adbPort(), adbHost());
+  const socket = connect(env.adbPort(), env.adbHost());
   const timer = setTimeout(
     () => socket.destroy(new AdbError("adb did not answer in time", { late: true })),
     handshakeDeadlineMs,
@@ -184,7 +163,9 @@ export function push(
   deadlineMs = FILE_DEADLINE_MS,
 ): Promise<void> {
   validateRemotePath(remotePath);
-  const payload = Buffer.isBuffer(bytes) ? bytes : Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+  const payload = Buffer.isBuffer(bytes)
+    ? bytes
+    : Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength);
   return open([`host:transport:${serial}`, "sync:"], deadlineMs, async (read, write) => {
     write(syncPacket("SEND", Buffer.from(`${remotePath},${0o100644}`)));
     for (let at = 0; at < payload.length; at += CHUNK) {

@@ -1,5 +1,6 @@
-import { Android, type DeviceInfo, listDevices } from "./android";
+import { Android, listDevices } from "./android";
 import { Store } from "./store";
+import type { ActionFlags, DeviceInfo, Selector } from "./types";
 
 interface Devices {
   listDevices(probe?: boolean): Promise<DeviceInfo[]>;
@@ -13,8 +14,8 @@ function actionOptions(options: string[]) {
   const split = options.indexOf("--");
   const rawFlags = split < 0 ? options : options.slice(0, split);
   const words = split < 0 ? [] : options.slice(split + 1);
-  let selector: { id?: string; text?: string } | undefined;
-  const flags: { fresh?: boolean; meta?: number; scan?: boolean } = {};
+  let selector: Selector | undefined;
+  const flags: ActionFlags = {};
   for (let i = 0; i < rawFlags.length; i++) {
     const flag = rawFlags[i];
     if (flag === "--on") selector = JSON.parse(rawFlags[++i]!);
