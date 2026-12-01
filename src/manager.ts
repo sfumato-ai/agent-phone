@@ -1,8 +1,8 @@
-import { Android, listDevices } from "./android";
+import { Android, type DeviceInfo, listDevices } from "./android";
 import { Store } from "./store";
 
 interface Devices {
-  listDevices(): Promise<{ serial: string; model: string; state: string }[]>;
+  listDevices(probe?: boolean): Promise<DeviceInfo[]>;
   android(serial: string): Pick<Android, "drive" | "close">;
 }
 
@@ -84,7 +84,7 @@ export async function execute(
 
     const why = reason.slice(reason.indexOf("=") + 1);
     const checkReady = async () => {
-      const phones = await devices.listDevices();
+      const phones = await devices.listDevices(false);
       if (!phones.some((p) => p.serial === serial && p.state === "device"))
         throw new Error("device_not_ready");
     };

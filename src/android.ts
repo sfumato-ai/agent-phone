@@ -1,7 +1,35 @@
 import { resolve } from "node:path";
 import { SaxesParser } from "saxes";
-import { devices as adbDevices, shell as adbShell } from "./adb";
+import { AdbError, devices as adbDevices, shell as adbShell } from "./adb";
 import { UiAutomator } from "./uiautomator";
+
+const FACTS_SCRIPT = [
+  "getprop sys.boot_completed",
+  "getprop ro.build.version.release",
+  'n=$(settings get global device_name); if [ -z "$n" ] || [ "$n" = "null" ]; then n=$(settings get secure bluetooth_name); fi; printf \'device_name: %s\\n\' "$n"',
+  "dumpsys battery",
+].join("; ");
+const BATTERY_LOW = 15;
+const HOT_C = 45;
+
+export type DeviceInfo = {
+  serial: string;
+  state: string;
+  model: string;
+  name?: string;
+  android?: string;
+  battery?: number | null;
+  tempC?: number | null;
+  problem?: string | null;
+};
+
+export type DeviceFacts = {
+  booted: boolean;
+  android: string;
+  name: string;
+  battery: number | null;
+  tempC: number | null;
+};
 
 export type Selector = { text?: string; id?: string };
 type Control = {
@@ -16,10 +44,56 @@ type Control = {
   focused: boolean;
 };
 
-export async function listDevices(): Promise<
-  Array<{ serial: string; state: string; model: string }>
-> {
-  return adbDevices();
+export function diagnose(state: string, facts: DeviceFacts | null): string | null {
+  if (state !== "device") return state;
+  if (!facts) return "no_answer";
+  if (!facts.booted) return "booting";
+  if (facts.tempC !== null && facts.tempC > HOT_C) return "hot";
+  if (facts.battery !== null && facts.battery < BATTERY_LOW) return "battery_low";
+  return null;
+}
+
+export function parseFacts(text: string): DeviceFacts {
+  const [boot = "", android = ""] = text.split("\n");
+  const rawName = text.match(/^device_name: *(.+)$/m)?.[1]?.trim() ?? "";
+  const level = text.match(/^ *level: *(\d+)/m)?.[1];
+  const tenths = text.match(/^ *temperature: *(-?\d+)/m)?.[1];
+  return {
+    booted: boot.trim() === "1",
+    android: android.trim(),
+    name: rawName === "null" ? "" : rawName,
+    battery: level ? Number(level) : null,
+    tempC: tenths ? Number(tenths) / 10 : null,
+  };
+}
+
+async function askFacts(serial: string): Promise<DeviceFacts | null> {
+  try {
+    return parseFacts((await adbShell(serial, FACTS_SCRIPT, 3_000)).output);
+  } catch (error) {
+    if (error instanceof AdbError) return null;
+    throw error;
+  }
+}
+
+export async function listDevices(probe = true): Promise<DeviceInfo[]> {
+  const listed = await adbDevices();
+  if (!probe) return listed;
+  return Promise.all(
+    listed.map(async ({ serial, state, model }): Promise<DeviceInfo> => {
+      const facts = state === "device" ? await askFacts(serial) : null;
+      return {
+        serial,
+        state,
+        model,
+        name: facts?.name ?? "",
+        android: facts?.android ?? "",
+        battery: facts?.battery ?? null,
+        tempC: facts?.tempC ?? null,
+        problem: diagnose(state, facts),
+      };
+    }),
+  );
 }
 
 function elements(xml: string, on?: Selector): Control[] {

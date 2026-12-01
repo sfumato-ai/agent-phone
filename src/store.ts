@@ -6,8 +6,25 @@ import { join } from "node:path";
 
 type Lease = { owner: string; task: string; since: number; until: number };
 type Routine = { steps: string[][]; commands: string[][] };
-type Device = { serial: string; state: string; model: string };
-type Seen = { model: string; lastSeen: number };
+export type Device = {
+  serial: string;
+  state: string;
+  model: string;
+  name?: string;
+  android?: string;
+  battery?: number | null;
+  tempC?: number | null;
+  problem?: string | null;
+};
+type Seen = {
+  model: string;
+  name?: string;
+  android?: string;
+  battery?: number | null;
+  tempC?: number | null;
+  problem?: string | null;
+  lastSeen: number;
+};
 type Details = Record<string, unknown>;
 type Update<T> = { command?: [string, ...string[]]; result: T };
 
@@ -201,15 +218,32 @@ export class Store {
   async inventory(devices: Device[]) {
     const key = this.prefix + "inventory";
     const now = seconds();
-    const live = new Map(devices.map((device) => [device.serial, device.state]));
+    const existing = await this.send<Record<string, string>>("HGETALL", [key]);
+    const live = new Map(devices.map((device) => [device.serial, device]));
     if (devices.length) {
-      const fields = devices.flatMap(({ serial, model }) => [
-        serial,
-        JSON.stringify({ model, lastSeen: now }),
-      ]);
+      const fields = devices.flatMap((device) => {
+        const prior: Partial<Seen> = existing[device.serial]
+          ? JSON.parse(existing[device.serial]!)
+          : {};
+        const record: Seen = {
+          model: device.model || prior.model || "",
+          name: device.name || prior.name || "",
+          android: device.android || prior.android || "",
+          battery: device.battery ?? null,
+          tempC: device.tempC ?? null,
+          problem:
+            device.problem !== undefined
+              ? device.problem
+              : device.state === "device"
+                ? null
+                : device.state,
+          lastSeen: now,
+        };
+        return [device.serial, JSON.stringify(record)];
+      });
       await this.send("HSET", [key, ...fields]);
     }
-    const seen = await this.send<Record<string, string>>("HGETALL", [key]);
+    const seen = devices.length ? await this.send<Record<string, string>>("HGETALL", [key]) : existing;
     const serials = Object.keys(seen).sort();
     const leases = serials.length
       ? await this.send<(string | null)[]>(
@@ -219,9 +253,29 @@ export class Store {
       : [];
     const phones = serials.map((serial, index) => {
       const info: Seen = JSON.parse(seen[serial]!);
-      const state = live.get(serial) ?? "disconnected";
+      const current = live.get(serial);
+      const state = current?.state ?? "disconnected";
+      const problem = current
+        ? current.problem !== undefined
+          ? current.problem
+          : state === "device"
+            ? null
+            : state
+        : "disconnected";
       const lease: Lease | null = leases[index] ? JSON.parse(leases[index]!) : null;
-      return { serial, ...info, state, healthy: state === "device", lease };
+      return {
+        serial,
+        name: info.name ?? "",
+        model: info.model,
+        android: info.android ?? "",
+        battery: current ? (info.battery ?? null) : null,
+        tempC: current ? (info.tempC ?? null) : null,
+        lastSeen: info.lastSeen,
+        state,
+        problem,
+        healthy: state === "device" && problem === null,
+        lease,
+      };
     });
     const active = phones.filter((p) => p.healthy).length;
     const busy = phones.filter((p) => p.healthy && p.lease).length;
