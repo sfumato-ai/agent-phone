@@ -1,8 +1,12 @@
+<p align="center">
+  <img alt="sfumato agent-phone: TypeScript CLI for AI agents to drive Android phones" src="docs/assets/agent-phone-banner-dark.png" width="100%">
+</p>
+
 # Agent Phone
 
 Agent Phone is a TypeScript CLI that lets a coding agent control Android one step at a time. It uses UIAutomator2 to read text and controls on the screen. The agent can open an app, tap a button, fill in a field, and check what changed.
 
-![Agent Phone controls Android over local ADB and uses Redis for inventory, leases, routines, and action history.](docs/architecture.svg)
+![Agent Phone architecture in Sfumato Smoke & Signal: coding agents invoke the Bun CLI while operators watch and take control over WebSocket :8039; Redis tracks inventory, leases, locks, routines, and history, while raw ADB TCP :5037 drives UIAutomator2 and 60 FPS scrcpy-server v3.3.1 on USB phones or emulators.](docs/architecture.svg)
 
 ## Connect a device
 

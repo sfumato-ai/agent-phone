@@ -1,56 +1,218 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1080 420" width="1080" height="420" xml:lang="en" role="img" aria-labelledby="title desc">
-  <title id="title">Agent Phone architecture</title>
-  <desc id="desc">A coding agent runs the Bun CLI on the host. The CLI calls the TypeScript device manager, which coordinates Redis and the Android driver in the same Bun process. Redis stores inventory, leases, routines, and action history. The driver uses the local ADB server to reach a USB phone or Android emulator by serial number. UIAutomator2 reads screen elements on Android. The CLI returns the result as JSON.</desc>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1660 860" width="1660" height="860" xml:lang="en" role="img" aria-labelledby="title desc" font-family="'Martian Mono', ui-monospace, SFMono-Regular, Menlo, monospace">
+  <title id="title">agent-phone architecture</title>
+  <desc id="desc">Coding agents invoke the Bun CLI while operators open the Sfumato live watch webapp on port 8039. The CLI and device manager coordinate Redis for inventory, leases, locks, routines, and history, driving Android via UIAutomator2 and raw ADB TCP :5037. Live watch streams 60 FPS H.264 video and lease-gated 60 Hz touch, scroll, and key control through scrcpy-server v3.3.1.</desc>
   <defs>
-    <marker id="arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto">
-      <path d="M0 0 10 5 0 10Z" fill="#424c57"/>
+    <marker id="arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
+      <path d="M0,1 L9,5 L0,9 z" fill="#847f7a"/>
     </marker>
-    <style>
-      text { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif; fill: #1f2328; }
-      .title { font-size: 34px; font-weight: 700; }
-      .subtitle { font-size: 18px; fill: #465160; }
-      .label { font-size: 19px; font-weight: 650; }
-      .detail { font-size: 15px; fill: #384452; }
-      .edge { fill: none; stroke: #424c57; stroke-width: 1.8; marker-end: url(#arrow); }
-      .code { fill: #dcebfb; stroke: #7fa7d9; }
-      .device { fill: #ddf2e3; stroke: #7dbf93; }
-      rect { stroke-width: 1.4; }
-    </style>
+    <marker id="arrow-live" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
+      <path d="M0,1 L9,5 L0,9 z" fill="#ee4b2b"/>
+    </marker>
   </defs>
-  <rect width="1080" height="420" fill="white"/>
-  <text x="28" y="48" class="title">Agent Phone</text>
-  <text x="28" y="82" class="subtitle">The agent runs a command on the host and reads the JSON response.</text>
 
-  <g text-anchor="middle">
-    <rect x="28" y="159" width="162" height="78" rx="10" fill="white" stroke="#9aa3ad"/>
-    <text x="109" y="193" class="label">Coding agent</text>
-    <text x="109" y="216" class="detail">Codex or Claude Code</text>
-    <rect x="218" y="159" width="166" height="78" rx="10" class="code"/>
-    <text x="301" y="193" class="label">./agent-phone</text>
-    <text x="301" y="216" class="detail">Bun CLI · src/cli.ts</text>
-    <rect x="412" y="159" width="166" height="78" rx="10" class="code"/>
-    <text x="495" y="193" class="label">Device manager</text>
-    <text x="495" y="216" class="detail">src/manager.ts</text>
-    <rect x="606" y="159" width="176" height="78" rx="10" class="code"/>
-    <text x="694" y="193" class="label">Android driver</text>
-    <text x="694" y="216" class="detail">src/android.ts · ADB</text>
-    <rect x="834" y="110" width="218" height="72" rx="10" class="device"/>
-    <text x="943" y="140" class="label">Android phone</text>
-    <text x="943" y="162" class="detail">Connected via USB</text>
-    <rect x="834" y="214" width="218" height="72" rx="10" class="device"/>
-    <text x="943" y="244" class="label">Android emulator</text>
-    <text x="943" y="266" class="detail">Running on the host</text>
+  <!-- Ground: lamp-950 -->
+  <rect width="1660" height="860" fill="#0d0b09"/>
+
+  <g transform="translate(48, 44)">
+    <!-- Official 16x16 Sfumato Ramp mark (scaled 2x = 32x32 crisp) -->
+    <g transform="translate(0, 6) scale(2)" fill="#f4efe7" shape-rendering="crispEdges">
+      <rect x="4" y="0" width="1" height="1"/><rect x="6" y="0" width="1" height="1"/><rect x="8" y="0" width="1" height="1"/><rect x="10" y="0" width="1" height="1"/><rect x="12" y="0" width="4" height="1"/>
+      <rect x="1" y="1" width="1" height="1"/><rect x="3" y="1" width="1" height="1"/><rect x="5" y="1" width="1" height="1"/><rect x="7" y="1" width="9" height="1"/>
+      <rect x="4" y="2" width="1" height="1"/><rect x="6" y="2" width="1" height="1"/><rect x="8" y="2" width="1" height="1"/><rect x="10" y="2" width="1" height="1"/><rect x="12" y="2" width="4" height="1"/>
+      <rect x="1" y="3" width="1" height="1"/><rect x="3" y="3" width="1" height="1"/><rect x="5" y="3" width="1" height="1"/><rect x="7" y="3" width="9" height="1"/>
+      <rect x="4" y="4" width="1" height="1"/><rect x="6" y="4" width="1" height="1"/><rect x="8" y="4" width="1" height="1"/><rect x="10" y="4" width="1" height="1"/><rect x="12" y="4" width="4" height="1"/>
+      <rect x="1" y="5" width="1" height="1"/><rect x="3" y="5" width="1" height="1"/><rect x="5" y="5" width="1" height="1"/><rect x="7" y="5" width="9" height="1"/>
+      <rect x="4" y="6" width="1" height="1"/><rect x="6" y="6" width="1" height="1"/><rect x="8" y="6" width="1" height="1"/><rect x="10" y="6" width="1" height="1"/><rect x="12" y="6" width="4" height="1"/>
+      <rect x="1" y="7" width="1" height="1"/><rect x="3" y="7" width="1" height="1"/><rect x="5" y="7" width="1" height="1"/><rect x="7" y="7" width="9" height="1"/>
+      <rect x="4" y="8" width="1" height="1"/><rect x="6" y="8" width="1" height="1"/><rect x="8" y="8" width="1" height="1"/><rect x="10" y="8" width="1" height="1"/><rect x="12" y="8" width="4" height="1"/>
+      <rect x="1" y="9" width="1" height="1"/><rect x="3" y="9" width="1" height="1"/><rect x="5" y="9" width="1" height="1"/><rect x="7" y="9" width="9" height="1"/>
+      <rect x="4" y="10" width="1" height="1"/><rect x="6" y="10" width="1" height="1"/><rect x="8" y="10" width="1" height="1"/><rect x="10" y="10" width="1" height="1"/><rect x="12" y="10" width="4" height="1"/>
+      <rect x="1" y="11" width="1" height="1"/><rect x="3" y="11" width="1" height="1"/><rect x="5" y="11" width="1" height="1"/><rect x="7" y="11" width="9" height="1"/>
+      <rect x="4" y="12" width="1" height="1"/><rect x="6" y="12" width="1" height="1"/><rect x="8" y="12" width="1" height="1"/><rect x="10" y="12" width="1" height="1"/><rect x="12" y="12" width="4" height="1"/>
+      <rect x="1" y="13" width="1" height="1"/><rect x="3" y="13" width="1" height="1"/><rect x="5" y="13" width="1" height="1"/><rect x="7" y="13" width="9" height="1"/>
+      <rect x="4" y="14" width="1" height="1"/><rect x="6" y="14" width="1" height="1"/><rect x="8" y="14" width="1" height="1"/><rect x="10" y="14" width="1" height="1"/><rect x="12" y="14" width="4" height="1"/>
+      <rect x="1" y="15" width="1" height="1"/><rect x="3" y="15" width="1" height="1"/><rect x="5" y="15" width="1" height="1"/><rect x="7" y="15" width="9" height="1"/>
+    </g>
+
+    <!-- Header -->
+    <text x="48" y="34" font-size="32" font-weight="500" letter-spacing="-0.03em" fill="#f4efe7">agent-phone</text>
+    <text x="308" y="31" font-size="13" fill="#847f7a" letter-spacing="0.12em">ARCHITECTURE · SMOKE &amp; SIGNAL</text>
+    <text x="0" y="76" font-size="17" font-family="'Host Grotesk', system-ui, -apple-system, sans-serif" fill="#a39d98">Local Android control over raw ADB :5037, Redis-backed leases and routines, and 60 Hz live H.264 watch.</text>
+
+    <!-- Legend -->
+    <g transform="translate(1218, 14)">
+      <circle cx="8" cy="8" r="4" fill="#ee4b2b"/>
+      <text x="20" y="12" font-size="11.5" letter-spacing="0.08em" fill="#a39d98">LIVE SIGNAL · LEASE-GATED CONTROL</text>
+      <line x1="0" y1="30" x2="18" y2="30" stroke="#847f7a" stroke-width="1.5"/>
+      <text x="26" y="34" font-size="11.5" letter-spacing="0.08em" fill="#847f7a">CLI · ADB · REDIS DATA FLOW</text>
+    </g>
+
+    <!-- Zone 1: Clients -->
+    <text x="0" y="132" font-size="11" font-weight="500" letter-spacing="0.12em" fill="#847f7a">CLIENTS</text>
+    <rect x="0" y="144" width="244" height="616" rx="10" fill="#151210" stroke="#393431" stroke-width="1"/>
+
+    <!-- Browser Watch UI -->
+    <rect x="18" y="172" width="208" height="184" rx="8" fill="#1f1b18" stroke="#f4efe7" stroke-width="1.5"/>
+    <circle cx="34" cy="193" r="4" fill="#ee4b2b"/>
+    <text x="46" y="197" font-size="13" font-weight="500" fill="#f4efe7">Watch webapp</text>
+    <text x="30" y="222" font-size="11.5" fill="#a39d98">WebCodecs H.264 wall</text>
+    <text x="30" y="244" font-size="11.5" fill="#a39d98">single focus bezel</text>
+    <text x="30" y="266" font-size="11.5" fill="#a39d98">60 Hz touch · scroll</text>
+    <text x="30" y="288" font-size="11.5" fill="#a39d98">Take control · history</text>
+    <text x="30" y="310" font-size="11.5" fill="#a39d98">hardware keys · paste</text>
+    <text x="30" y="340" font-size="10.5" fill="#847f7a">web/ · http://:8039</text>
+
+    <!-- Coding Agents & CLI -->
+    <rect x="18" y="420" width="208" height="164" rx="8" fill="#1f1b18" stroke="#595450" stroke-width="1"/>
+    <text x="30" y="448" font-size="13" font-weight="500" fill="#f4efe7">Coding agents</text>
+    <text x="30" y="474" font-size="11.5" fill="#a39d98">Codex · Claude Code</text>
+    <text x="30" y="496" font-size="11.5" fill="#a39d98">./agent-phone &lt;cmd&gt;</text>
+    <text x="30" y="518" font-size="11.5" fill="#a39d98">AGENT_PHONE_OWNER</text>
+    <text x="30" y="540" font-size="11.5" fill="#a39d98">JSON stdout · routines</text>
+    <text x="30" y="568" font-size="10.5" fill="#847f7a">one step at a time</text>
+
+    <!-- Zone 2: Host Process -->
+    <text x="308" y="132" font-size="11" font-weight="500" letter-spacing="0.12em" fill="#847f7a">HOST · AGENT-PHONE (BUN · TYPESCRIPT · REDIS)</text>
+    <rect x="308" y="144" width="848" height="616" rx="10" fill="#151210" stroke="#393431" stroke-width="1"/>
+
+    <!-- Column 1 inside Host: watch.ts + cli/manager -->
+    <rect x="332" y="172" width="228" height="168" rx="8" fill="#1f1b18" stroke="#ee4b2b" stroke-width="1.4"/>
+    <circle cx="348" cy="193" r="4" fill="#ee4b2b"/>
+    <text x="360" y="197" font-size="13" font-weight="500" fill="#f4efe7">Watch server</text>
+    <text x="344" y="222" font-size="11.5" fill="#a39d98">GET / static web/ UI</text>
+    <text x="344" y="244" font-size="11.5" fill="#a39d98">WS /ws · 2 s device poll</text>
+    <text x="344" y="266" font-size="11.5" fill="#a39d98">multiplexed H.264 stream</text>
+    <text x="344" y="288" font-size="11.5" fill="#f76f4d">lease-gated 60 Hz input</text>
+    <text x="344" y="320" font-size="10.5" fill="#847f7a">src/watch.ts · :8039</text>
+
+    <rect x="332" y="420" width="228" height="164" rx="8" fill="#1f1b18" stroke="#f4efe7" stroke-width="1.5"/>
+    <text x="344" y="448" font-size="13" font-weight="500" fill="#f4efe7">CLI &amp; Manager</text>
+    <text x="344" y="474" font-size="11.5" fill="#a39d98">lease check · device lock</text>
+    <text x="344" y="496" font-size="11.5" fill="#a39d98">devices · health · history</text>
+    <text x="344" y="518" font-size="11.5" fill="#a39d98">routine save · run</text>
+    <text x="344" y="540" font-size="11.5" fill="#a39d98">open --fresh · push/pull</text>
+    <text x="344" y="568" font-size="10.5" fill="#847f7a">src/cli.ts · src/manager.ts</text>
+
+    <!-- Column 2 inside Host: mirror.ts + android/uiautomator -->
+    <rect x="616" y="172" width="236" height="168" rx="8" fill="#1f1b18" stroke="#ee4b2b" stroke-width="1.4"/>
+    <circle cx="632" cy="193" r="4" fill="#ee4b2b"/>
+    <text x="644" y="197" font-size="13" font-weight="500" fill="#f4efe7">Mirror hub</text>
+    <text x="628" y="222" font-size="11.5" fill="#a39d98">1 scrcpy hub per device</text>
+    <text x="628" y="244" font-size="11.5" fill="#a39d98">SPS/PPS + keyframe cache</text>
+    <text x="628" y="266" font-size="11.5" fill="#a39d98">wm size physical bounds</text>
+    <text x="628" y="288" font-size="11.5" fill="#f76f4d">binary control encoder</text>
+    <text x="628" y="320" font-size="10.5" fill="#847f7a">src/mirror.ts · auto-stop</text>
+
+    <rect x="616" y="420" width="236" height="164" rx="8" fill="#1f1b18" stroke="#595450" stroke-width="1"/>
+    <text x="628" y="448" font-size="13" font-weight="500" fill="#f4efe7">Android &amp; UIA2</text>
+    <text x="628" y="474" font-size="11.5" fill="#a39d98">auto-install u2.jar</text>
+    <text x="628" y="496" font-size="11.5" fill="#a39d98">XML snapshot · refs</text>
+    <text x="628" y="518" font-size="11.5" fill="#a39d98">tap · type · pressKeyCode</text>
+    <text x="628" y="540" font-size="11.5" fill="#a39d98">battery · temp · name</text>
+    <text x="628" y="568" font-size="10.5" fill="#847f7a">android.ts · uiautomator.ts</text>
+
+    <!-- Bottom spanning card: Redis store -->
+    <rect x="332" y="620" width="520" height="116" rx="8" fill="#1f1b18" stroke="#595450" stroke-width="1"/>
+    <text x="346" y="648" font-size="13" font-weight="500" fill="#f4efe7">Redis · source of truth</text>
+    <text x="838" y="648" font-size="10.5" text-anchor="end" fill="#847f7a">src/store.ts · redis://:6379</text>
+    <line x1="346" y1="660" x2="838" y2="660" stroke="#393431" stroke-width="1"/>
+    <text x="346" y="684" font-size="11.5" fill="#a39d98">device inventory &amp; health</text>
+    <text x="346" y="708" font-size="11.5" fill="#a39d98">TTL leases &amp; per-device locks</text>
+    <text x="612" y="684" font-size="11.5" fill="#a39d98">saved JSON routines</text>
+    <text x="612" y="708" font-size="11.5" fill="#a39d98">timestamped action history</text>
+
+    <!-- Column 3 inside Host: adb.ts + adb server :5037 -->
+    <rect x="908" y="172" width="224" height="412" rx="8" fill="#1f1b18" stroke="#595450" stroke-width="1"/>
+    <text x="922" y="202" font-size="13" font-weight="500" fill="#f4efe7">adb.ts</text>
+    <text x="922" y="228" font-size="11.5" fill="#a39d98">raw TCP socket only</text>
+    <text x="922" y="250" font-size="11.5" fill="#a39d98">never spawns adb bin</text>
+    <line x1="922" y1="272" x2="1118" y2="272" stroke="#393431" stroke-width="1"/>
+    <text x="922" y="298" font-size="11.5" fill="#f76f4d">openStream()</text>
+    <text x="922" y="320" font-size="11" fill="#a39d98">localabstract:scrcpy</text>
+    <line x1="922" y1="342" x2="1118" y2="342" stroke="#393431" stroke-width="1"/>
+    <text x="922" y="368" font-size="11.5" fill="#f4efe7">tcp:9008 JSON-RPC</text>
+    <text x="922" y="390" font-size="11" fill="#a39d98">UIAutomator2 helper</text>
+    <line x1="922" y1="412" x2="1118" y2="412" stroke="#393431" stroke-width="1"/>
+    <text x="922" y="438" font-size="11.5" fill="#f4efe7">shell v2 · sync:</text>
+    <text x="922" y="460" font-size="11" fill="#a39d98">push --scan · pull</text>
+    <text x="922" y="482" font-size="11" fill="#a39d98">host:devices · forward</text>
+    <text x="922" y="568" font-size="10.5" fill="#847f7a">src/adb.ts</text>
+
+    <rect x="908" y="620" width="224" height="116" rx="8" fill="#1f1b18" stroke="#595450" stroke-width="1"/>
+    <text x="922" y="648" font-size="13" font-weight="500" fill="#f4efe7">adb server :5037</text>
+    <text x="922" y="674" font-size="11.5" fill="#a39d98">local Platform-Tools</text>
+    <text x="922" y="696" font-size="11.5" fill="#a39d98">selects device by serial</text>
+    <text x="922" y="722" font-size="10.5" fill="#847f7a">USB &amp; emulator mux</text>
+
+    <!-- Zone 3: Android Devices -->
+    <text x="1256" y="132" font-size="11" font-weight="500" letter-spacing="0.12em" fill="#847f7a">ANDROID · USB PHONE OR EMULATOR</text>
+    <rect x="1256" y="144" width="308" height="616" rx="10" fill="#151210" stroke="#393431" stroke-width="1"/>
+
+    <!-- scrcpy-server -->
+    <rect x="1280" y="172" width="244" height="168" rx="8" fill="#1f1b18" stroke="#ee4b2b" stroke-width="1.4"/>
+    <circle cx="1296" cy="193" r="4" fill="#ee4b2b"/>
+    <text x="1308" y="197" font-size="13" font-weight="500" fill="#f4efe7">scrcpy-server</text>
+    <text x="1292" y="222" font-size="11.5" fill="#a39d98">MediaCodec 60 FPS H.264</text>
+    <text x="1292" y="244" font-size="11.5" fill="#f76f4d">60 Hz touch &amp; scroll</text>
+    <text x="1292" y="266" font-size="11.5" fill="#a39d98">zero UiAutomation lock</text>
+    <text x="1292" y="288" font-size="11.5" fill="#a39d98">auto-exits on EOF</text>
+    <text x="1292" y="320" font-size="10.5" fill="#847f7a">app_process · v3.3.1</text>
+
+    <!-- u2 helper -->
+    <rect x="1280" y="376" width="244" height="128" rx="8" fill="#1f1b18" stroke="#595450" stroke-width="1"/>
+    <text x="1292" y="404" font-size="13" font-weight="500" fill="#f4efe7">u2 helper :9008</text>
+    <text x="1292" y="428" font-size="11.5" fill="#a39d98">UiAutomation XML dump</text>
+    <text x="1292" y="450" font-size="11.5" fill="#a39d98">controls · tap · text</text>
+    <text x="1292" y="472" font-size="11.5" fill="#a39d98">keycodes · screenshot</text>
+    <text x="1292" y="494" font-size="10.5" fill="#847f7a">verified apk · on-demand</text>
+
+    <!-- Apps -->
+    <rect x="1280" y="532" width="244" height="64" rx="8" fill="#1f1b18" stroke="#393431" stroke-width="1"/>
+    <text x="1292" y="558" font-size="13" font-weight="500" fill="#f4efe7">Android apps</text>
+    <text x="1292" y="580" font-size="11.5" fill="#a39d98">Settings · target apps · UI</text>
+
+    <!-- adbd -->
+    <rect x="1280" y="620" width="244" height="116" rx="8" fill="#1f1b18" stroke="#595450" stroke-width="1"/>
+    <text x="1292" y="648" font-size="13" font-weight="500" fill="#f4efe7">adbd</text>
+    <text x="1292" y="674" font-size="11.5" fill="#a39d98">localabstract:scrcpy</text>
+    <text x="1292" y="696" font-size="11.5" fill="#a39d98">tcp:9008 · shell · sync</text>
+    <text x="1292" y="722" font-size="10.5" fill="#847f7a">USB debugging / AVD</text>
+
+    <!-- Arrows: Clients <-> Host -->
+    <!-- Watch browser <-> Watch server -->
+    <line x1="226" y1="256" x2="328" y2="256" stroke="#ee4b2b" stroke-width="1.8" marker-start="url(#arrow-live)" marker-end="url(#arrow-live)"/>
+    <!-- Coding agents -> CLI & Manager -->
+    <line x1="226" y1="502" x2="328" y2="502" stroke="#847f7a" stroke-width="1.6" marker-end="url(#arrow)"/>
+
+    <!-- Arrows inside Host -->
+    <!-- Watch server <-> Mirror hub -->
+    <line x1="560" y1="256" x2="612" y2="256" stroke="#ee4b2b" stroke-width="1.8" marker-start="url(#arrow-live)" marker-end="url(#arrow-live)"/>
+    <!-- Watch server -> Redis (lease check & history push) -->
+    <polyline points="560,312 588,312 588,616" fill="none" stroke="#847f7a" stroke-width="1.4" marker-end="url(#arrow)"/>
+    <!-- CLI & Manager -> Android & UIA2 -->
+    <line x1="560" y1="502" x2="612" y2="502" stroke="#847f7a" stroke-width="1.6" marker-end="url(#arrow)"/>
+    <!-- CLI & Manager -> Redis -->
+    <line x1="446" y1="584" x2="446" y2="616" stroke="#847f7a" stroke-width="1.6" marker-end="url(#arrow)"/>
+    <!-- Mirror hub <-> adb.ts (openStream) -->
+    <line x1="852" y1="256" x2="904" y2="256" stroke="#ee4b2b" stroke-width="1.8" marker-start="url(#arrow-live)" marker-end="url(#arrow-live)"/>
+    <!-- Android & UIA2 -> adb.ts -->
+    <line x1="852" y1="502" x2="904" y2="502" stroke="#847f7a" stroke-width="1.6" marker-end="url(#arrow)"/>
+    <!-- adb.ts -> adb server :5037 -->
+    <line x1="1020" y1="584" x2="1020" y2="616" stroke="#847f7a" stroke-width="1.6" marker-end="url(#arrow)"/>
+
+    <!-- Link: adb server :5037 <-> adbd -->
+    <line x1="1132" y1="678" x2="1276" y2="678" stroke="#847f7a" stroke-width="1.8" marker-start="url(#arrow)" marker-end="url(#arrow)"/>
+    <rect x="1166" y="646" width="76" height="22" rx="4" fill="#0d0b09" stroke="#393431" stroke-width="1"/>
+    <text x="1204" y="661" font-size="10.5" text-anchor="middle" fill="#f4efe7">USB / AVD</text>
+
+    <!-- Inside Android Device arrows -->
+    <!-- adbd -> scrcpy-server (outer right lane) -->
+    <polyline points="1524,672 1548,672 1548,256 1528,256" fill="none" stroke="#ee4b2b" stroke-width="1.6" marker-end="url(#arrow-live)"/>
+    <!-- adbd -> u2 helper (outer left lane inside device zone) -->
+    <polyline points="1280,654 1268,654 1268,440 1276,440" fill="none" stroke="#847f7a" stroke-width="1.5" marker-end="url(#arrow)"/>
+    <!-- scrcpy-server -> Apps (inner right lane) -->
+    <polyline points="1524,296 1536,296 1536,564 1528,564" fill="none" stroke="#ee4b2b" stroke-width="1.4" marker-end="url(#arrow-live)"/>
+    <!-- u2 helper -> Apps -->
+    <line x1="1402" y1="504" x2="1402" y2="528" stroke="#847f7a" stroke-width="1.5" marker-end="url(#arrow)"/>
   </g>
-  <path class="edge" d="M190 198 H215"/>
-  <path class="edge" d="M384 198 H409"/>
-  <path class="edge" d="M578 198 H603"/>
-  <path class="edge" d="M782 198 H808 V146 H831"/>
-  <path class="edge" d="M808 198 V250 H831"/>
-  <path class="edge" d="M495 237 V285"/>
-  <rect x="309" y="290" width="372" height="66" rx="10" fill="#ffecd2" stroke="#c89551"/>
-  <g text-anchor="middle">
-    <text x="495" y="317" class="label">Redis · src/store.ts</text>
-    <text x="495" y="338" class="detail">Inventory, owners, routines and action history</text>
-  </g>
-  <text x="28" y="396" class="detail">ADB selects the device by serial number. UIAutomator2 reads controls, taps elements, and enters text on Android.</text>
 </svg>
