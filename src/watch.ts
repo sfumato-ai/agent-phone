@@ -14,6 +14,7 @@ const WEB_DIR = join(import.meta.dir, "..", "web");
 const LEASE_CACHE_MS = 500;
 const POLL_INTERVAL_MS = 2_000;
 const MAX_PASTE_CHARS = 5_000;
+const MAX_WS_BUFFERED_BYTES = 256 * 1024;
 const textEncoder = new TextEncoder();
 
 function logError(event: string, error: unknown, extra: Record<string, unknown> = {}): void {
@@ -235,6 +236,10 @@ export function startWatchServer(options: WatchOptions = {}): WatchHandle {
           deviceHeight: event.deviceHeight,
         });
       } else if (event.kind === "frame") {
+        // [NOTE] Skip delta frames when socket backpressure builds so slow or backgrounded tabs snap back to live on the next keyframe.
+        if (!event.config && !event.keyframe && ws.getBufferedAmount() > MAX_WS_BUFFERED_BYTES) {
+          return;
+        }
         try {
           ws.sendBinary(frameVideoPacket(serial, event.header, event.payload));
         } catch {}

@@ -1,6 +1,7 @@
 const PACKET_FLAG_CONFIG = 1n << 63n;
 const PACKET_FLAG_KEYFRAME = 1n << 62n;
 const PACKET_PTS_MASK = (1n << 62n) - 1n;
+const MAX_DECODE_QUEUE_SIZE = 4;
 const textDecoder = new TextDecoder();
 
 const toHexByte = (value) => value.toString(16).padStart(2, "0");
@@ -120,6 +121,11 @@ export class PhoneDecoder {
     if (this.waitingForKey) {
       if (!isKeyframe) return;
       this.waitingForKey = false;
+    }
+    // [NOTE] Drop delta frames when WebCodecs falls behind so playback snaps back to live on the next keyframe.
+    if (!isConfig && !isKeyframe && this.decoder.decodeQueueSize > MAX_DECODE_QUEUE_SIZE) {
+      this.waitingForKey = true;
+      return;
     }
 
     // [NOTE] Annex-B WebCodecs without an AVCC description needs SPS/PPS prepended to IDR frames.

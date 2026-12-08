@@ -19,9 +19,11 @@ const SCREENSHOT_INTERVAL_MS = 125;
 const MAX_SCREENSHOT_ERRORS = 3;
 const TAP_SLOP_PT = 10;
 const DRAG_DURATION_SECONDS = 0.05;
-const SWIPE_DOWN_PAUSE_MS = 30;
+const SWIPE_DOWN_PAUSE_MS = 25;
 const SWIPE_TOUCH_MOVE_MS = 250;
-const SWIPE_SCROLL_MOVE_MS = 180;
+const SWIPE_SCROLL_MOVE_MS = 140;
+const BACK_SOURCE_TIMEOUT_MS = 1_500;
+const WDA_KEYS_FREQUENCY = 60;
 const APP_SWITCHER_DURATION_SECONDS = 0.05;
 const APP_SWITCHER_HOLD_SECONDS = 0.5;
 const META_SHIFT_ON = 1;
@@ -72,6 +74,11 @@ type PendingScroll = {
   vScroll: number;
 };
 
+type PendingText = {
+  text: string;
+  fallbackPasteboard: boolean;
+};
+
 type DirectWdaConnection = {
   client: WdaClient;
   prefix: string;
@@ -103,6 +110,8 @@ type StreamingState = {
   touch?: ActiveTouch;
   pendingScroll?: PendingScroll;
   scrollScheduled: boolean;
+  pendingText?: PendingText;
+  textScheduled: boolean;
   inputChain: Promise<void>;
 };
 
@@ -289,13 +298,21 @@ export function findNavigationBackButton(
   if (!xml.trim() || !Number.isFinite(deviceWidth) || deviceWidth <= 0) return undefined;
   let navigationBarDepth = 0;
   let backButton: { x: number; y: number } | undefined;
+  let fallbackBackButton: { x: number; y: number } | undefined;
   const parser = new SaxesParser();
   parser.on("opentag", ({ name, attributes }) => {
     if (name === "XCUIElementTypeNavigationBar") {
       navigationBarDepth += 1;
       return;
     }
-    if (navigationBarDepth === 0 || backButton || name !== "XCUIElementTypeButton") return;
+    if (backButton || name !== "XCUIElementTypeButton") return;
+    const inNavBar = navigationBarDepth > 0;
+    // [NOTE] Safari places its Back button in XCUIElementTypeToolbar instead of XCUIElementTypeNavigationBar.
+    const isToolbarBackButton =
+      !inNavBar &&
+      !fallbackBackButton &&
+      (attributes.name === "BackButton" || attributes.label === "Back");
+    if (!inNavBar && !isToolbarBackButton) return;
     if (attributes.enabled === "false") return;
     const rawX = attributes.x;
     const rawY = attributes.y;
@@ -318,7 +335,12 @@ export function findNavigationBackButton(
     ) {
       return;
     }
-    backButton = { x: Math.round(x + width / 2), y: Math.round(y + height / 2) };
+    const center = { x: Math.round(x + width / 2), y: Math.round(y + height / 2) };
+    if (inNavBar) {
+      backButton = center;
+    } else {
+      fallbackBackButton = center;
+    }
   });
   parser.on("closetag", ({ name }) => {
     if (name === "XCUIElementTypeNavigationBar" && navigationBarDepth > 0) {
@@ -330,7 +352,7 @@ export function findNavigationBackButton(
   } catch {
     return undefined;
   }
-  return backButton;
+  return backButton ?? fallbackBackButton;
 }
 
 function mapPoint(
@@ -559,7 +581,7 @@ async function sendBack(
         "GET",
         "/source?format=xml&excluded_attributes=visible",
         undefined,
-        3_000,
+        BACK_SOURCE_TIMEOUT_MS,
         false,
       );
       if (signal.aborted) return;
@@ -614,47 +636,23 @@ async function sendTextInput(
   fallbackPasteboard: boolean,
   signal: AbortSignal,
 ): Promise<void> {
-  let activeId: string | undefined;
-  try {
-    const active =
-      transport.kind === "direct"
-        ? (
-            await directRequest<Record<string, unknown>>(
-              transport,
-              "GET",
-              "/element/active",
-              undefined,
-              10_000,
-            )
-          ).value
-        : await appiumRequest<Record<string, unknown>>(
-            `${transport.endpoint}/element/active`,
-            "GET",
-            undefined,
-            10_000,
-            signal,
-          );
-    const id = active?.[ELEMENT_ID_KEY];
-    if (typeof id === "string" && id.length > 0) activeId = id;
-  } catch (error) {
-    const isNoSuchElement =
-      (error instanceof AppiumHttpError || error instanceof WdaHttpError) &&
-      error.code === "no such element";
-    if (!isNoSuchElement && !fallbackPasteboard) return;
-  }
-
-  if (activeId) {
-    const path = `/element/${encodeURIComponent(activeId)}/value`;
-    if (transport.kind === "direct") {
-      await directRequest(transport, "POST", path, { text }, 15_000);
-    } else {
-      await appiumRequest(`${transport.endpoint}${path}`, "POST", { text }, 15_000, signal);
-    }
-    return;
-  }
-
-  if (!fallbackPasteboard) return;
   if (transport.kind === "direct") {
+    try {
+      // [NOTE] Direct WDA /wda/keys synthesizes text in one call without a slow /element/active round-trip.
+      await directRequest(
+        transport,
+        "POST",
+        "/wda/keys",
+        { value: [...text], frequency: WDA_KEYS_FREQUENCY },
+        15_000,
+      );
+      return;
+    } catch (error) {
+      if (!fallbackPasteboard || signal.aborted) {
+        if (error instanceof WdaHttpError || signal.aborted) return;
+        throw error;
+      }
+    }
     await directRequest(
       transport,
       "POST",
@@ -662,18 +660,42 @@ async function sendTextInput(
       { content: Buffer.from(text, "utf8").toString("base64"), contentType: "plaintext" },
       15_000,
     );
-  } else {
-    await appiumRequest(
-      `${transport.endpoint}/execute/sync`,
-      "POST",
-      {
-        script: "mobile: setPasteboard",
-        args: [{ content: text, contentType: "plaintext" }],
-      },
-      15_000,
+    return;
+  }
+
+  let activeId: string | undefined;
+  try {
+    const active = await appiumRequest<Record<string, unknown>>(
+      `${transport.endpoint}/element/active`,
+      "GET",
+      undefined,
+      10_000,
       signal,
     );
+    const id = active?.[ELEMENT_ID_KEY];
+    if (typeof id === "string" && id.length > 0) activeId = id;
+  } catch (error) {
+    const isNoSuchElement = error instanceof AppiumHttpError && error.code === "no such element";
+    if (!isNoSuchElement && !fallbackPasteboard) return;
   }
+
+  if (activeId) {
+    const path = `/element/${encodeURIComponent(activeId)}/value`;
+    await appiumRequest(`${transport.endpoint}${path}`, "POST", { text }, 15_000, signal);
+    return;
+  }
+
+  if (!fallbackPasteboard) return;
+  await appiumRequest(
+    `${transport.endpoint}/execute/sync`,
+    "POST",
+    {
+      script: "mobile: setPasteboard",
+      args: [{ content: text, contentType: "plaintext" }],
+    },
+    15_000,
+    signal,
+  );
 }
 
 function logMirrorInputError(serial: string, error: unknown): void {
@@ -690,6 +712,9 @@ function enqueueInput(
 ): boolean {
   if (hub.state.phase !== "streaming") return false;
   const state = hub.state;
+  // [NOTE] Seal any buffered text batch when a non-text input is enqueued so later keystrokes cannot reorder ahead of it.
+  state.pendingText = undefined;
+  state.textScheduled = false;
   state.inputChain = state.inputChain
     .then(async () => {
       if (hub.state !== state || state.abort.signal.aborted) return;
@@ -702,6 +727,37 @@ function enqueueInput(
       logMirrorInputError(serial, error);
     });
   return true;
+}
+
+function enqueueTextInput(
+  serial: string,
+  hub: IosMirrorHub,
+  state: StreamingState,
+  text: string,
+  fallbackPasteboard: boolean,
+): boolean {
+  if (state.pendingText) {
+    state.pendingText.text += text;
+    state.pendingText.fallbackPasteboard =
+      state.pendingText.fallbackPasteboard || fallbackPasteboard;
+  } else {
+    state.pendingText = { text, fallbackPasteboard };
+  }
+  if (state.textScheduled) return true;
+  const batch = state.pendingText;
+  const enqueued = enqueueInput(serial, hub, async (transport, signal) => {
+    if (state.pendingText === batch) {
+      state.pendingText = undefined;
+      state.textScheduled = false;
+    }
+    if (!batch.text) return;
+    await sendTextInput(transport, batch.text, batch.fallbackPasteboard, signal);
+  });
+  if (enqueued) {
+    state.pendingText = batch;
+    state.textScheduled = true;
+  }
+  return enqueued;
 }
 
 export function sendInput(serial: string, input: MirrorInput): boolean {
@@ -886,18 +942,14 @@ export function sendInput(serial: string, input: MirrorInput): boolean {
       }
       const text = keycodeToText(input.keycode, input.meta);
       if (text !== null) {
-        return enqueueInput(serial, hub, (transport, signal) =>
-          sendTextInput(transport, text, false, signal),
-        );
+        return enqueueTextInput(serial, hub, state, text, false);
       }
       return true;
     }
     case "text":
     case "paste": {
       if (!input.text) return true;
-      return enqueueInput(serial, hub, (transport, signal) =>
-        sendTextInput(transport, input.text, true, signal),
-      );
+      return enqueueTextInput(serial, hub, state, input.text, true);
     }
   }
 }
@@ -1496,6 +1548,7 @@ async function runHub(serial: string, hub: IosMirrorHub): Promise<void> {
               deviceWidth: estimatedWidth,
               deviceHeight: estimatedHeight,
               scrollScheduled: false,
+              textScheduled: false,
               inputChain: Promise.resolve(),
             };
             streamingState = nextState;
@@ -1570,6 +1623,7 @@ async function runHub(serial: string, hub: IosMirrorHub): Promise<void> {
         deviceWidth: control.deviceWidth,
         deviceHeight: control.deviceHeight,
         scrollScheduled: false,
+        textScheduled: false,
         inputChain: Promise.resolve(),
       };
       hub.state = streamingState;

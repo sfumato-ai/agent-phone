@@ -272,6 +272,9 @@ test("streams MJPEG frames, shares one hub, replays latest frame, translates all
     iosMirror.sendInput(serial, { kind: "key", action: "up", keycode, meta: 0 });
   }
   iosMirror.sendInput(serial, { kind: "key", action: "down", keycode: 29, meta: 1 }); // 'A'
+  await waitFor(() =>
+    calls.some((c) => c.path.endsWith("/element/el-input/value") && c.body.text === "A"),
+  );
 
   // Paste while an element is active -> /element/:id/value.
   iosMirror.sendInput(serial, { kind: "paste", text: "Hello iOS" });
@@ -288,7 +291,7 @@ test("streams MJPEG frames, shares one hub, replays latest frame, translates all
     ),
   );
 
-  // Verify pointer actions: tap, drag (250 ms), and scroll (180 ms) all use fast /actions.
+  // Verify pointer actions: tap, drag (250 ms), and scroll (140 ms) all use fast /actions.
   const actionBodies = calls
     .filter((call) => call.path.endsWith("/actions"))
     .map((call) => (call.body.actions as { actions: Record<string, unknown>[] }[])[0]?.actions);
@@ -301,15 +304,15 @@ test("streams MJPEG frames, shares one hub, replays latest frame, translates all
     [
       { type: "pointerMove", duration: 0, x: 100, y: 600, origin: "viewport" },
       { type: "pointerDown", button: 0 },
-      { type: "pause", duration: 30 },
+      { type: "pause", duration: 25 },
       { type: "pointerMove", duration: 250, x: 100, y: 200, origin: "viewport" },
       { type: "pointerUp", button: 0 },
     ],
     [
       { type: "pointerMove", duration: 0, x: 195, y: 542, origin: "viewport" },
       { type: "pointerDown", button: 0 },
-      { type: "pause", duration: 30 },
-      { type: "pointerMove", duration: 180, x: 195, y: 302, origin: "viewport" },
+      { type: "pause", duration: 25 },
+      { type: "pointerMove", duration: 140, x: 195, y: 302, origin: "viewport" },
       { type: "pointerUp", button: 0 },
     ],
   ]);
@@ -569,7 +572,7 @@ test("direct usbmuxd mirror streams MJPEG and delivers all inputs over WdaClient
   const mjpegAddr = mjpegTcp.address();
   if (!mjpegAddr || typeof mjpegAddr === "string") throw new Error("unexpected address");
 
-  let activeElement: Record<string, unknown> | null = { [ELEMENT_ID_KEY]: "wda-input" };
+  let failWdaKeys = false;
   const mockMux = await startMockUsbmuxMirror(
     sockPath,
     udid,
@@ -583,14 +586,14 @@ test("direct usbmuxd mirror streams MJPEG and delivers all inputs over WdaClient
       if (call.path === "/session/direct-mirror-1/window/size") {
         return { value: { width: 414, height: 896 } };
       }
-      if (call.path === "/session/direct-mirror-1/element/active") {
-        if (!activeElement) {
+      if (call.path === "/session/direct-mirror-1/wda/keys") {
+        if (failWdaKeys) {
           return {
-            status: 404,
-            value: { error: "no such element", message: "no active element" },
+            status: 500,
+            value: { error: "unknown error", message: "keyboard is not present" },
           };
         }
-        return { value: activeElement };
+        return { value: null };
       }
       return { value: null };
     },
@@ -667,24 +670,21 @@ test("direct usbmuxd mirror streams MJPEG and delivers all inputs over WdaClient
       vScroll: -2,
     });
 
-    // Hardware keys + ignored Android keys + printable key + text + paste.
+    // Hardware keys + printable keys + text + paste (rapid text inputs coalesce into one /wda/keys request).
     for (const keycode of [3, 24, 25, 223, 224, 4, 187]) {
       iosMirror.sendInput(serial, { kind: "key", action: "down", keycode, meta: 0 });
       iosMirror.sendInput(serial, { kind: "key", action: "up", keycode, meta: 0 });
     }
     iosMirror.sendInput(serial, { kind: "key", action: "down", keycode: 29, meta: 1 }); // 'A'
+    iosMirror.sendInput(serial, { kind: "key", action: "down", keycode: 30, meta: 0 }); // 'b'
     iosMirror.sendInput(serial, { kind: "text", text: "Direct Text" });
     iosMirror.sendInput(serial, { kind: "paste", text: "Hello WDA" });
     await waitFor(() =>
-      mockMux.wdaCalls.some(
-        (c) =>
-          c.path === "/session/direct-mirror-1/element/wda-input/value" &&
-          c.body.text === "Hello WDA",
-      ),
+      mockMux.wdaCalls.some((c) => c.path === "/session/direct-mirror-1/wda/keys"),
     );
 
-    // Paste with no active element -> base64 /wda/setPasteboard.
-    activeElement = null;
+    // Paste when /wda/keys fails -> base64 /wda/setPasteboard fallback.
+    failWdaKeys = true;
     iosMirror.sendInput(serial, { kind: "paste", text: "Clipboard WDA" });
     await waitFor(() =>
       mockMux.wdaCalls.some((c) => c.path === "/session/direct-mirror-1/wda/setPasteboard"),
@@ -717,15 +717,15 @@ test("direct usbmuxd mirror streams MJPEG and delivers all inputs over WdaClient
       [
         { type: "pointerMove", duration: 0, x: 100, y: 600, origin: "viewport" },
         { type: "pointerDown", button: 0 },
-        { type: "pause", duration: 30 },
+        { type: "pause", duration: 25 },
         { type: "pointerMove", duration: 250, x: 100, y: 200, origin: "viewport" },
         { type: "pointerUp", button: 0 },
       ],
       [
         { type: "pointerMove", duration: 0, x: 207, y: 568, origin: "viewport" },
         { type: "pointerDown", button: 0 },
-        { type: "pause", duration: 30 },
-        { type: "pointerMove", duration: 180, x: 207, y: 328, origin: "viewport" },
+        { type: "pause", duration: 25 },
+        { type: "pointerMove", duration: 140, x: 207, y: 328, origin: "viewport" },
         { type: "pointerUp", button: 0 },
       ],
     ]);
@@ -756,11 +756,17 @@ test("direct usbmuxd mirror streams MJPEG and delivers all inputs over WdaClient
       { path: "/session/direct-mirror-1/wda/unlock", body: {} },
     ]);
 
-    // Verify printable key, text, and paste-to-element calls.
-    const valueCalls = mockMux.wdaCalls
-      .filter((c) => c.path === "/session/direct-mirror-1/element/wda-input/value")
+    // Verify printable keys, text, and paste coalesced into /wda/keys without calling /element/active.
+    expect(mockMux.wdaCalls.some((c) => c.path === "/session/direct-mirror-1/element/active")).toBe(
+      false,
+    );
+    const keyCalls = mockMux.wdaCalls
+      .filter((c) => c.path === "/session/direct-mirror-1/wda/keys")
       .map((c) => c.body);
-    expect(valueCalls).toEqual([{ text: "A" }, { text: "Direct Text" }, { text: "Hello WDA" }]);
+    expect(keyCalls).toEqual([
+      { value: [..."AbDirect TextHello WDA"], frequency: 60 },
+      { value: [..."Clipboard WDA"], frequency: 60 },
+    ]);
 
     // Verify pasteboard fallback encodes UTF-8 as base64.
     const pasteboardCall = mockMux.wdaCalls.find(
@@ -945,7 +951,7 @@ test("direct WDA bottom-edge upward swipe triggers POST /wda/homescreen and BACK
       [
         { type: "pointerMove", duration: 0, x: 100, y: 882, origin: "viewport" },
         { type: "pointerDown", button: 0 },
-        { type: "pause", duration: 30 },
+        { type: "pause", duration: 25 },
         { type: "pointerMove", duration: 250, x: 320, y: 810, origin: "viewport" },
         { type: "pointerUp", button: 0 },
       ],
@@ -1059,8 +1065,8 @@ test("coalesces rapid scroll inputs into a single clamped drag while a drag is i
       [
         { type: "pointerMove", duration: 0, x: 207, y: 538, origin: "viewport" },
         { type: "pointerDown", button: 0 },
-        { type: "pause", duration: 30 },
-        { type: "pointerMove", duration: 180, x: 207, y: 358, origin: "viewport" },
+        { type: "pause", duration: 25 },
+        { type: "pointerMove", duration: 140, x: 207, y: 358, origin: "viewport" },
         { type: "pointerUp", button: 0 },
       ],
       [
@@ -1072,10 +1078,10 @@ test("coalesces rapid scroll inputs into a single clamped drag while a drag is i
           origin: "viewport",
         },
         { type: "pointerDown", button: 0 },
-        { type: "pause", duration: 30 },
+        { type: "pause", duration: 25 },
         {
           type: "pointerMove",
-          duration: 180,
+          duration: 140,
           x: 207,
           y: Math.round(448 - maxDy / 2),
           origin: "viewport",
@@ -1126,6 +1132,144 @@ test("findNavigationBackButton locates left-side enabled NavigationBar button an
   expect(
     iosMirror.findNavigationBackButton("<XCUIElementTypeNavigationBar><unclosed", 414),
   ).toBeUndefined();
+});
+
+test("findNavigationBackButton falls back to Safari toolbar BackButton and prefers NavigationBar when both exist", () => {
+  const safariToolbarXml = `<?xml version="1.0" encoding="UTF-8"?>
+<AppiumAUT>
+  <XCUIElementTypeApplication x="0" y="0" width="414" height="896">
+    <XCUIElementTypeToolbar x="0" y="818" width="414" height="44">
+      <XCUIElementTypeButton type="XCUIElementTypeButton" name="BackButton" label="Back" enabled="true" accessible="true" x="0" y="818" width="60" height="44" />
+      <XCUIElementTypeButton type="XCUIElementTypeButton" name="ForwardButton" label="Forward" enabled="true" accessible="true" x="72" y="818" width="60" height="44" />
+    </XCUIElementTypeToolbar>
+  </XCUIElementTypeApplication>
+</AppiumAUT>`;
+  expect(iosMirror.findNavigationBackButton(safariToolbarXml, 414)).toEqual({ x: 30, y: 840 });
+
+  const disabledSafariBackXml = `<AppiumAUT>
+    <XCUIElementTypeToolbar x="0" y="818" width="414" height="44">
+      <XCUIElementTypeButton name="BackButton" label="Back" enabled="false" x="0" y="818" width="60" height="44" />
+    </XCUIElementTypeToolbar>
+  </AppiumAUT>`;
+  expect(iosMirror.findNavigationBackButton(disabledSafariBackXml, 414)).toBeUndefined();
+
+  const bothToolbarAndNavBarXml = `<AppiumAUT>
+    <XCUIElementTypeToolbar x="0" y="818" width="414" height="44">
+      <XCUIElementTypeButton name="BackButton" label="Back" enabled="true" x="0" y="818" width="60" height="44" />
+    </XCUIElementTypeToolbar>
+    <XCUIElementTypeNavigationBar x="0" y="44" width="414" height="44">
+      <XCUIElementTypeButton name="Settings" enabled="true" x="8" y="44" width="90" height="44" />
+    </XCUIElementTypeNavigationBar>
+  </AppiumAUT>`;
+  expect(iosMirror.findNavigationBackButton(bothToolbarAndNavBarXml, 414)).toEqual({
+    x: 53,
+    y: 66,
+  });
+});
+
+test("coalesces rapid printable keys into one /wda/keys request while preserving order around non-text inputs", async () => {
+  const udid = "00008110-00123456789000A4";
+  const serial = `ios:${udid}`;
+  const socketPath = join(cacheDir, "usbmuxd-mirror-keys");
+
+  delete process.env.AGENT_PHONE_APPIUM_URL;
+  process.env.AGENT_PHONE_USBMUX_SOCKET = socketPath;
+
+  let notifyFirstKeysStarted: (() => void) | undefined;
+  const firstKeysStarted = new Promise<void>((resolve) => {
+    notifyFirstKeysStarted = resolve;
+  });
+  let unblockFirstKeys: (() => void) | undefined;
+  const firstKeysGate = new Promise<void>((resolve) => {
+    unblockFirstKeys = resolve;
+  });
+  let keysCallCount = 0;
+
+  const mockMux = await startMockUsbmuxMirror(socketPath, udid, async (call) => {
+    if (call.method === "GET" && call.path === "/status") {
+      return { sessionId: "direct-keys-1", value: { ready: true } };
+    }
+    if (call.path === "/session/direct-keys-1/appium/settings") {
+      return { value: {} };
+    }
+    if (call.path === "/session/direct-keys-1/window/size") {
+      return { value: { width: 414, height: 896 } };
+    }
+    if (call.method === "GET" && call.path === "/screenshot") {
+      return { value: Buffer.from(JPEG_FRAME_1).toString("base64") };
+    }
+    if (call.path === "/session/direct-keys-1/wda/keys") {
+      keysCallCount += 1;
+      if (keysCallCount === 1) {
+        notifyFirstKeysStarted?.();
+        await firstKeysGate;
+      }
+      return { value: null };
+    }
+    return { value: null };
+  });
+
+  try {
+    const events: MirrorEvent[] = [];
+    const unsubscribe = iosMirror.subscribe(serial, (event) => events.push(event));
+    await waitFor(() => events.some((event) => event.kind === "meta"));
+
+    // Burst 1: 2 synchronous keys coalesce into one initial /wda/keys call ("hi").
+    iosMirror.sendInput(serial, { kind: "key", action: "down", keycode: 36, meta: 0 }); // 'h'
+    iosMirror.sendInput(serial, { kind: "key", action: "down", keycode: 37, meta: 0 }); // 'i'
+    await firstKeysStarted;
+
+    // Burst 2: while Burst 1 is in flight, type "abc", tap, then type "xy" -> 2 separate batches separated by the tap.
+    for (const keycode of [29, 30, 31]) {
+      iosMirror.sendInput(serial, { kind: "key", action: "down", keycode, meta: 0 });
+    }
+    iosMirror.sendInput(serial, {
+      kind: "touch",
+      action: "down",
+      x: 207,
+      y: 448,
+      width: 414,
+      height: 896,
+    });
+    iosMirror.sendInput(serial, {
+      kind: "touch",
+      action: "up",
+      x: 207,
+      y: 448,
+      width: 414,
+      height: 896,
+    });
+    for (const keycode of [52, 53]) {
+      iosMirror.sendInput(serial, { kind: "key", action: "down", keycode, meta: 0 });
+    }
+
+    unblockFirstKeys?.();
+    await waitFor(
+      () =>
+        mockMux.wdaCalls.filter((call) => call.path === "/session/direct-keys-1/wda/keys").length >=
+        3,
+    );
+
+    const sequence = mockMux.wdaCalls
+      .filter(
+        (call) =>
+          call.path === "/session/direct-keys-1/wda/keys" ||
+          call.path === "/session/direct-keys-1/actions",
+      )
+      .map((call) => (call.path.endsWith("/wda/keys") ? call.body : "tap"));
+    expect(sequence).toEqual([
+      { value: ["h", "i"], frequency: 60 },
+      { value: ["a", "b", "c"], frequency: 60 },
+      "tap",
+      { value: ["x", "y"], frequency: 60 },
+    ]);
+
+    unsubscribe();
+  } finally {
+    unblockFirstKeys?.();
+    iosMirror.stopAll();
+    await mockMux.stop();
+  }
 });
 
 test("direct WDA BACK taps NavigationBar back button when present and falls back to left-edge drag when absent", async () => {
@@ -1724,7 +1868,7 @@ test("directRequest recovers from HTTP 404 invalid session id by forcing POST /s
         }
         return { value: null };
       }
-      if (call.path === `/session/${activeSessionId}/element/active`) {
+      if (call.path === `/session/${activeSessionId}/wda/keys`) {
         return {
           status: 404,
           value: { error: "no such element", message: "no active element" },
