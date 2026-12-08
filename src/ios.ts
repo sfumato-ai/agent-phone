@@ -1059,7 +1059,9 @@ export class IPhone implements Phone {
       const session = await this.ensureSession();
       await beforeInput();
       if (session.kind === "direct") {
-        if (resolved.kind === "button") {
+        if (resolved.kind === "button" && resolved.name === "home") {
+          await session.client.request("POST", "/wda/homescreen", {});
+        } else if (resolved.kind === "button") {
           await session.client.request("POST", `${session.prefix}/wda/pressButton`, {
             name: resolved.name,
           });

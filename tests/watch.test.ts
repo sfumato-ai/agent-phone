@@ -401,7 +401,7 @@ test("watch server discovers iOS simulators, streams JPEG frames over WS, and fo
     await waitFor(() => jsons.some((m) => m.type === "control.error" && m.error === "not_leased"));
     expect(appiumCalls.some((c) => c.path.endsWith("/actions"))).toBe(false);
 
-    // Lease the simulator, send tap + HOME key, verify Appium receives both.
+    // Lease the simulator, send tap + HOME + BACK keys, verify Appium receives all three.
     const leaseRes = await fetch(`${base}/api/phones/${encodeURIComponent(iosSerial)}/lease`, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
@@ -440,14 +440,37 @@ test("watch server discovers iOS simulators, streams JPEG frames over WS, and fo
         meta: 0,
       }),
     );
+    ws.send(
+      JSON.stringify({
+        type: "key",
+        serial: iosSerial,
+        action: "down",
+        keycode: 4,
+        meta: 0,
+      }),
+    );
 
     await waitFor(
       () =>
-        appiumCalls.some((c) => c.path.endsWith("/actions")) &&
+        appiumCalls.filter((c) => c.path.endsWith("/actions")).length >= 2 &&
         appiumCalls.some(
           (c) => c.path.endsWith("/execute/sync") && c.body.script === "mobile: pressButton",
         ),
     );
+
+    const actionPayloads = appiumCalls
+      .filter((c) => c.path.endsWith("/actions"))
+      .map((c) => (c.body.actions as { actions: Record<string, unknown>[] }[])[0]?.actions);
+    expect(actionPayloads[1]).toEqual([
+      { type: "pointerMove", duration: 0, x: 4, y: 422 },
+      { type: "pointerDown", button: 0 },
+      { type: "pointerMove", duration: 220, x: 281, y: 422 },
+      { type: "pointerUp", button: 0 },
+    ]);
+
+    const appJs = await (await fetch(`${base}/app.js`)).text();
+    expect(appJs).toContain('const ANDROID_ONLY_HW_KEYS = new Set(["APP_SWITCH"]);');
+    expect(appJs).toContain("function activePhones()");
 
     ws.close();
     await waitFor(() => iosMirror.activeCount() === 0);

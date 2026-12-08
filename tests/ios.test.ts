@@ -652,6 +652,7 @@ test("physical IPhone uses direct usbmuxd WDA without touching Appium and keeps 
     await usbPhone.drive("open", ["com.example.app"], undefined, beforeInput);
     await usbPhone.drive("open", ["com.example.app"], undefined, beforeInput, { fresh: true });
     await usbPhone.drive("key", ["HOME"], undefined, beforeInput);
+    await usbPhone.drive("key", ["VOLUME_UP"], undefined, beforeInput);
     await usbPhone.drive("key", ["LOCK"], undefined, beforeInput);
     await usbPhone.drive("key", ["UNLOCK"], undefined, beforeInput);
 
@@ -732,13 +733,15 @@ test("physical IPhone uses direct usbmuxd WDA without touching Appium and keeps 
       mockWda.wdaCalls
         .filter(
           (c) =>
+            c.path === "/wda/homescreen" ||
             c.path.includes("/wda/pressButton") ||
             c.path.endsWith("/wda/lock") ||
             c.path.endsWith("/wda/unlock"),
         )
         .map((c) => ({ path: c.path, body: c.body })),
     ).toEqual([
-      { path: "/session/wda-warm-1/wda/pressButton", body: { name: "home" } },
+      { path: "/wda/homescreen", body: {} },
+      { path: "/session/wda-warm-1/wda/pressButton", body: { name: "volumeUp" } },
       { path: "/session/wda-warm-1/wda/lock", body: {} },
       { path: "/session/wda-warm-1/wda/unlock", body: {} },
     ]);
@@ -754,7 +757,7 @@ test("physical IPhone uses direct usbmuxd WDA without touching Appium and keeps 
     const secondRun = mockWda.wdaCalls.slice(countBefore);
     expect(secondRun.map((c) => `${c.method} ${c.path}`)).toEqual([
       "GET /status",
-      "POST /session/wda-warm-1/wda/pressButton",
+      "POST /wda/homescreen",
     ]);
   } finally {
     await usbPhone.close();

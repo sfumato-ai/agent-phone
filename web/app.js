@@ -57,7 +57,11 @@ function showToast(text) {
   }, 2600);
 }
 
-const ANDROID_ONLY_HW_KEYS = new Set(["BACK", "APP_SWITCH"]);
+const ANDROID_ONLY_HW_KEYS = new Set(["APP_SWITCH"]);
+
+function activePhones() {
+  return [...state.phones.values()].filter((p) => p.state === "device");
+}
 
 function phoneTitle(phone) {
   return phone?.name || phone?.model || phone?.serial || "—";
@@ -192,22 +196,27 @@ function syncWatches() {
 }
 
 function renderOverlays(serial) {
+  const phone = state.phones.get(serial);
   const vs = state.videoStates.get(serial) ?? { phase: "connecting" };
+  const offline = Boolean(phone && phone.state !== "device");
+  const title = offline ? phone.state : vs.phase === "error" ? "Stream error" : "Connecting";
+  const detail = offline ? "" : (vs.message ?? "");
+  const hidden = !offline && vs.phase === "streaming";
   const card = state.cards.get(serial);
   if (card) {
-    card.overlay.hidden = vs.phase === "streaming";
-    card.overlayTitle.textContent = vs.phase === "error" ? "Stream error" : "Connecting";
-    card.overlayDetail.textContent = vs.message ?? "";
+    card.overlay.hidden = hidden;
+    card.overlayTitle.textContent = title;
+    card.overlayDetail.textContent = detail;
   }
   if (state.view.mode === "focus" && state.view.serial === serial) {
-    dom.focusOverlay.hidden = vs.phase === "streaming";
-    dom.focusOverlayTitle.textContent = vs.phase === "error" ? "Stream error" : "Connecting";
-    dom.focusOverlayDetail.textContent = vs.message ?? "";
+    dom.focusOverlay.hidden = hidden;
+    dom.focusOverlayTitle.textContent = title;
+    dom.focusOverlayDetail.textContent = detail;
   }
 }
 
 function renderWall() {
-  const list = [...state.phones.values()];
+  const list = activePhones();
   dom.wallEmpty.hidden = list.length > 0;
   const present = new Set(list.map((p) => p.serial));
   for (const [serial, card] of [...state.cards.entries()]) {
@@ -266,8 +275,10 @@ function renderWall() {
 function renderFocus() {
   const serial = state.view.serial;
   const phone = serial ? state.phones.get(serial) : null;
+  const tabs = activePhones();
+  if (phone && phone.state !== "device") tabs.push(phone);
   dom.switcher.replaceChildren();
-  for (const p of state.phones.values()) {
+  for (const p of tabs) {
     const btn = document.createElement("button");
     btn.type = "button";
     btn.className = "switch-tab";

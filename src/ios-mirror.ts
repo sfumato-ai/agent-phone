@@ -278,11 +278,29 @@ function hardwareActionForKeycode(keycode: number): HardwareAction | null {
   }
 }
 
+async function sendHome(transport: MirrorTransport, signal: AbortSignal): Promise<void> {
+  if (transport.kind === "direct") {
+    await transport.client.request("POST", "/wda/homescreen", {}, 15_000);
+    return;
+  }
+  await appiumRequest(
+    `${transport.endpoint}/execute/sync`,
+    "POST",
+    { script: "mobile: pressButton", args: [{ name: "home" }] },
+    15_000,
+    signal,
+  );
+}
+
 async function sendHardwareAction(
   transport: MirrorTransport,
   action: HardwareAction,
   signal: AbortSignal,
 ): Promise<void> {
+  if (action.kind === "button" && action.name === "home") {
+    await sendHome(transport, signal);
+    return;
+  }
   if (transport.kind === "direct") {
     if (action.kind === "button") {
       await transport.client.request(
@@ -468,6 +486,13 @@ export function sendInput(serial: string, input: MirrorInput): boolean {
           ),
         );
       }
+      if (
+        touch.downY >= state.deviceHeight - 36 &&
+        touch.downY - pt.y >= 60 &&
+        Math.abs(pt.x - touch.downX) < touch.downY - pt.y
+      ) {
+        return enqueueInput(hub, (transport, signal) => sendHome(transport, signal));
+      }
       const duration = clamp(Date.now() - touch.downAt, 100, 1_000);
       return enqueueInput(hub, (transport, signal) =>
         sendPointerActions(
@@ -531,6 +556,22 @@ export function sendInput(serial: string, input: MirrorInput): boolean {
     }
     case "key": {
       if (input.action !== "down") return true;
+      if (input.keycode === 4) {
+        const y = Math.round(state.deviceHeight * 0.5);
+        const endX = Math.round(state.deviceWidth * 0.72);
+        return enqueueInput(hub, (transport, signal) =>
+          sendPointerActions(
+            transport,
+            [
+              { type: "pointerMove", duration: 0, x: 4, y },
+              { type: "pointerDown", button: 0 },
+              { type: "pointerMove", duration: 220, x: endX, y },
+              { type: "pointerUp", button: 0 },
+            ],
+            signal,
+          ),
+        );
+      }
       const hw = hardwareActionForKeycode(input.keycode);
       if (hw) {
         return enqueueInput(hub, (transport, signal) => sendHardwareAction(transport, hw, signal));

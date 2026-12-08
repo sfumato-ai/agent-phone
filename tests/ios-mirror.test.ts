@@ -256,7 +256,7 @@ test("streams MJPEG frames, shares one hub, replays latest frame, translates all
     vScroll: -2,
   });
 
-  // Hardware keys (HOME, VOL+, VOL-, SLEEP, WAKEUP) + unsupported BACK/RECENTS ignored + printable key.
+  // Hardware keys (HOME, VOL+, VOL-, SLEEP, WAKEUP) + BACK swipe-back + ignored RECENTS + printable key.
   for (const keycode of [3, 24, 25, 223, 224, 4, 187]) {
     iosMirror.sendInput(serial, { kind: "key", action: "down", keycode, meta: 0 });
     iosMirror.sendInput(serial, { kind: "key", action: "up", keycode, meta: 0 });
@@ -278,11 +278,11 @@ test("streams MJPEG frames, shares one hub, replays latest frame, translates all
     ),
   );
 
-  // Verify pointer actions: tap, drag, scroll.
+  // Verify pointer actions: tap, drag, scroll, BACK left-edge swipe.
   const actionBodies = calls
     .filter((c) => c.path.endsWith("/actions"))
     .map((c) => (c.body.actions as { actions: Record<string, unknown>[] }[])[0]?.actions);
-  expect(actionBodies).toHaveLength(3);
+  expect(actionBodies).toHaveLength(4);
   expect(actionBodies[0]).toEqual([
     { type: "pointerMove", duration: 0, x: 195, y: 422 },
     { type: "pointerDown", button: 0 },
@@ -292,8 +292,14 @@ test("streams MJPEG frames, shares one hub, replays latest frame, translates all
   expect(actionBodies[1]?.[2]).toMatchObject({ type: "pointerMove", x: 100, y: 200 });
   expect(actionBodies[2]?.[0]).toEqual({ type: "pointerMove", duration: 0, x: 195, y: 542 });
   expect(actionBodies[2]?.[2]).toEqual({ type: "pointerMove", duration: 180, x: 195, y: 302 });
+  expect(actionBodies[3]).toEqual([
+    { type: "pointerMove", duration: 0, x: 4, y: 422 },
+    { type: "pointerDown", button: 0 },
+    { type: "pointerMove", duration: 220, x: 281, y: 422 },
+    { type: "pointerUp", button: 0 },
+  ]);
 
-  // Verify execute/sync calls: hardware buttons + setPasteboard (no BACK/RECENTS).
+  // Verify execute/sync calls: hardware buttons + setPasteboard (no RECENTS).
   const execBodies = calls.filter((c) => c.path.endsWith("/execute/sync")).map((c) => c.body);
   expect(execBodies).toEqual([
     { script: "mobile: pressButton", args: [{ name: "home" }] },
@@ -640,11 +646,11 @@ test("direct usbmuxd mirror streams MJPEG and delivers all inputs over WdaClient
       },
     });
 
-    // Verify tap, drag, scroll actions.
+    // Verify tap, drag, scroll, and BACK left-edge swipe-back actions.
     const actionBodies = mockMux.wdaCalls
       .filter((c) => c.path === "/session/direct-mirror-1/actions")
       .map((c) => (c.body.actions as { actions: Record<string, unknown>[] }[])[0]?.actions);
-    expect(actionBodies).toHaveLength(3);
+    expect(actionBodies).toHaveLength(4);
     expect(actionBodies[0]).toEqual([
       { type: "pointerMove", duration: 0, x: 207, y: 448 },
       { type: "pointerDown", button: 0 },
@@ -654,18 +660,25 @@ test("direct usbmuxd mirror streams MJPEG and delivers all inputs over WdaClient
     expect(actionBodies[1]?.[2]).toMatchObject({ type: "pointerMove", x: 100, y: 200 });
     expect(actionBodies[2]?.[0]).toEqual({ type: "pointerMove", duration: 0, x: 207, y: 568 });
     expect(actionBodies[2]?.[2]).toEqual({ type: "pointerMove", duration: 180, x: 207, y: 328 });
+    expect(actionBodies[3]).toEqual([
+      { type: "pointerMove", duration: 0, x: 4, y: 448 },
+      { type: "pointerDown", button: 0 },
+      { type: "pointerMove", duration: 220, x: 298, y: 448 },
+      { type: "pointerUp", button: 0 },
+    ]);
 
-    // Verify hardware key endpoints directly on WDA.
+    // Verify hardware key endpoints directly on WDA (HOME uses /wda/homescreen).
     const hwCalls = mockMux.wdaCalls
       .filter(
         (c) =>
+          c.path === "/wda/homescreen" ||
           c.path.endsWith("/wda/pressButton") ||
           c.path.endsWith("/wda/lock") ||
           c.path.endsWith("/wda/unlock"),
       )
       .map((c) => ({ path: c.path, body: c.body }));
     expect(hwCalls).toEqual([
-      { path: "/session/direct-mirror-1/wda/pressButton", body: { name: "home" } },
+      { path: "/wda/homescreen", body: {} },
       { path: "/session/direct-mirror-1/wda/pressButton", body: { name: "volumeUp" } },
       { path: "/session/direct-mirror-1/wda/pressButton", body: { name: "volumeDown" } },
       { path: "/session/direct-mirror-1/wda/lock", body: {} },
@@ -744,6 +757,107 @@ test("direct usbmuxd mirror falls back to direct WdaClient GET /screenshot polli
     expect(iosMirror.activeCount()).toBe(0);
     await Bun.sleep(30);
     expect(mockMux.wdaCalls.some((c) => c.method === "DELETE")).toBe(false);
+  } finally {
+    iosMirror.stopAll();
+    await mockMux.stop();
+  }
+});
+
+test("direct WDA bottom-edge upward swipe triggers POST /wda/homescreen and BACK triggers left-edge swipe-back", async () => {
+  const udid = "00008110-001234567890009B";
+  const serial = `ios:${udid}`;
+  const sockPath = join(cacheDir, "usbmuxd-mirror-nav");
+
+  delete process.env.AGENT_PHONE_APPIUM_URL;
+  process.env.AGENT_PHONE_USBMUX_SOCKET = sockPath;
+
+  const mockMux = await startMockUsbmuxMirror(sockPath, udid, (call) => {
+    if (call.method === "GET" && call.path === "/status") {
+      return { sessionId: "direct-nav-1", value: { ready: true } };
+    }
+    if (call.path === "/session/direct-nav-1/appium/settings") {
+      return { value: {} };
+    }
+    if (call.path === "/session/direct-nav-1/window/size") {
+      return { value: { width: 414, height: 896 } };
+    }
+    if (call.method === "GET" && call.path === "/screenshot") {
+      return { value: Buffer.from(JPEG_FRAME_1).toString("base64") };
+    }
+    return { value: null };
+  });
+
+  try {
+    const events: MirrorEvent[] = [];
+    const unsub = iosMirror.subscribe(serial, (ev) => events.push(ev));
+    await waitFor(() => events.some((e) => e.kind === "meta"));
+
+    // Bottom-edge upward swipe (Face ID home indicator: downY >= 896 - 36, dy >= 60, vertical).
+    iosMirror.sendInput(serial, {
+      kind: "touch",
+      action: "down",
+      x: 207,
+      y: 882,
+      width: 414,
+      height: 896,
+    });
+    iosMirror.sendInput(serial, {
+      kind: "touch",
+      action: "up",
+      x: 215,
+      y: 720,
+      width: 414,
+      height: 896,
+    });
+
+    // Horizontal swipe near the bottom edge should remain a regular pointer drag, not home.
+    iosMirror.sendInput(serial, {
+      kind: "touch",
+      action: "down",
+      x: 100,
+      y: 882,
+      width: 414,
+      height: 896,
+    });
+    iosMirror.sendInput(serial, {
+      kind: "touch",
+      action: "up",
+      x: 320,
+      y: 810,
+      width: 414,
+      height: 896,
+    });
+
+    // BACK key (keycode 4) triggers standard iOS left-edge swipe-back.
+    iosMirror.sendInput(serial, { kind: "key", action: "down", keycode: 4, meta: 0 });
+    iosMirror.sendInput(serial, { kind: "key", action: "up", keycode: 4, meta: 0 });
+
+    await waitFor(
+      () =>
+        mockMux.wdaCalls.filter((c) => c.path === "/session/direct-nav-1/actions").length >= 2 &&
+        mockMux.wdaCalls.some((c) => c.method === "POST" && c.path === "/wda/homescreen"),
+    );
+
+    const homeCalls = mockMux.wdaCalls.filter(
+      (c) => c.method === "POST" && c.path === "/wda/homescreen",
+    );
+    expect(homeCalls).toHaveLength(1);
+    expect(homeCalls[0]?.body).toEqual({});
+
+    const actionBodies = mockMux.wdaCalls
+      .filter((c) => c.path === "/session/direct-nav-1/actions")
+      .map((c) => (c.body.actions as { actions: Record<string, unknown>[] }[])[0]?.actions);
+    expect(actionBodies).toHaveLength(2);
+    expect(actionBodies[0]?.[0]).toEqual({ type: "pointerMove", duration: 0, x: 100, y: 882 });
+    expect(actionBodies[0]?.[2]).toMatchObject({ type: "pointerMove", x: 320, y: 810 });
+    expect(actionBodies[1]).toEqual([
+      { type: "pointerMove", duration: 0, x: 4, y: 448 },
+      { type: "pointerDown", button: 0 },
+      { type: "pointerMove", duration: 220, x: 298, y: 448 },
+      { type: "pointerUp", button: 0 },
+    ]);
+
+    unsub();
   } finally {
     iosMirror.stopAll();
     await mockMux.stop();
