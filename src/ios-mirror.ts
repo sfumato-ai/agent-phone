@@ -20,6 +20,7 @@ const MJPEG_FIRST_FRAME_TIMEOUT_MS = 1_500;
 const SCREENSHOT_INTERVAL_MS = 125;
 const MAX_SCREENSHOT_ERRORS = 3;
 const TAP_SLOP_PT = 10;
+const DRAG_DURATION_SEC = 0.05;
 const META_SHIFT_ON = 1;
 const META_ALT_ON = 2;
 const META_CTRL_ON = 4096;
@@ -47,9 +48,13 @@ type Subscriber = (event: MirrorEvent) => void;
 type ActiveTouch = {
   downX: number;
   downY: number;
-  lastX: number;
-  lastY: number;
-  downAt: number;
+};
+
+type PendingScroll = {
+  x: number;
+  y: number;
+  hScroll: number;
+  vScroll: number;
 };
 
 type MirrorTransport =
@@ -63,6 +68,8 @@ type StreamingState = {
   deviceWidth: number;
   deviceHeight: number;
   touch?: ActiveTouch;
+  pendingScroll?: PendingScroll;
+  scrollScheduled: boolean;
   inputChain: Promise<void>;
 };
 
@@ -348,6 +355,34 @@ async function sendPointerActions(
   await appiumRequest(`${transport.endpoint}/actions`, "POST", payload, 15_000, signal);
 }
 
+async function sendDrag(
+  transport: MirrorTransport,
+  fromX: number,
+  fromY: number,
+  toX: number,
+  toY: number,
+  durationSec: number,
+  signal: AbortSignal,
+): Promise<void> {
+  const payload = { fromX, fromY, toX, toY, duration: durationSec };
+  if (transport.kind === "direct") {
+    await transport.client.request(
+      "POST",
+      `${transport.prefix}/wda/dragfromtoforduration`,
+      payload,
+      15_000,
+    );
+    return;
+  }
+  await appiumRequest(
+    `${transport.endpoint}/execute/sync`,
+    "POST",
+    { script: "mobile: dragFromToForDuration", args: [payload] },
+    15_000,
+    signal,
+  );
+}
+
 async function sendTextInput(
   transport: MirrorTransport,
   text: string,
@@ -448,20 +483,10 @@ export function sendInput(serial: string, input: MirrorInput): boolean {
         state.deviceHeight,
       );
       if (input.action === "down") {
-        state.touch = {
-          downX: pt.x,
-          downY: pt.y,
-          lastX: pt.x,
-          lastY: pt.y,
-          downAt: Date.now(),
-        };
+        state.touch = { downX: pt.x, downY: pt.y };
         return true;
       }
       if (input.action === "move") {
-        if (state.touch) {
-          state.touch.lastX = pt.x;
-          state.touch.lastY = pt.y;
-        }
         return true;
       }
       if (input.action === "cancel") {
@@ -493,21 +518,12 @@ export function sendInput(serial: string, input: MirrorInput): boolean {
       ) {
         return enqueueInput(hub, (transport, signal) => sendHome(transport, signal));
       }
-      const duration = clamp(Date.now() - touch.downAt, 100, 1_000);
       return enqueueInput(hub, (transport, signal) =>
-        sendPointerActions(
-          transport,
-          [
-            { type: "pointerMove", duration: 0, x: touch.downX, y: touch.downY },
-            { type: "pointerDown", button: 0 },
-            { type: "pointerMove", duration, x: pt.x, y: pt.y },
-            { type: "pointerUp", button: 0 },
-          ],
-          signal,
-        ),
+        sendDrag(transport, touch.downX, touch.downY, pt.x, pt.y, DRAG_DURATION_SEC, signal),
       );
     }
     case "scroll": {
+      if (input.hScroll === 0 && input.vScroll === 0) return true;
       const pt = mapPoint(
         input.x,
         input.y,
@@ -516,60 +532,62 @@ export function sendInput(serial: string, input: MirrorInput): boolean {
         state.deviceWidth,
         state.deviceHeight,
       );
-      const dx =
-        input.hScroll === 0
-          ? 0
-          : Math.sign(input.hScroll) *
-            clamp(
-              Math.round(Math.abs(input.hScroll) * 100),
-              24,
-              Math.max(24, Math.round(state.deviceWidth * 0.4)),
-            );
-      const dy =
-        input.vScroll === 0
-          ? 0
-          : Math.sign(input.vScroll) *
-            clamp(
-              Math.round(Math.abs(input.vScroll) * 120),
-              24,
-              Math.max(24, Math.round(state.deviceHeight * 0.45)),
-            );
-      const maxX = Math.max(0, state.deviceWidth - 1);
-      const maxY = Math.max(0, state.deviceHeight - 1);
-      const startX = clamp(Math.round(pt.x - dx / 2), 0, maxX);
-      const endX = clamp(Math.round(pt.x + dx / 2), 0, maxX);
-      const startY = clamp(Math.round(pt.y - dy / 2), 0, maxY);
-      const endY = clamp(Math.round(pt.y + dy / 2), 0, maxY);
-      if (startX === endX && startY === endY) return true;
-      return enqueueInput(hub, (transport, signal) =>
-        sendPointerActions(
-          transport,
-          [
-            { type: "pointerMove", duration: 0, x: startX, y: startY },
-            { type: "pointerDown", button: 0 },
-            { type: "pointerMove", duration: 180, x: endX, y: endY },
-            { type: "pointerUp", button: 0 },
-          ],
-          signal,
-        ),
-      );
+      if (state.pendingScroll) {
+        state.pendingScroll.x = pt.x;
+        state.pendingScroll.y = pt.y;
+        state.pendingScroll.hScroll += input.hScroll;
+        state.pendingScroll.vScroll += input.vScroll;
+      } else {
+        state.pendingScroll = {
+          x: pt.x,
+          y: pt.y,
+          hScroll: input.hScroll,
+          vScroll: input.vScroll,
+        };
+      }
+      if (state.scrollScheduled) return true;
+      state.scrollScheduled = true;
+      return enqueueInput(hub, async (transport, signal) => {
+        const scroll = state.pendingScroll;
+        state.pendingScroll = undefined;
+        state.scrollScheduled = false;
+        if (!scroll) return;
+
+        const dx =
+          Math.abs(scroll.hScroll) < 1e-6
+            ? 0
+            : Math.sign(scroll.hScroll) *
+              clamp(
+                Math.round(Math.abs(scroll.hScroll) * 100),
+                24,
+                Math.max(24, Math.round(state.deviceWidth * 0.65)),
+              );
+        const dy =
+          Math.abs(scroll.vScroll) < 1e-6
+            ? 0
+            : Math.sign(scroll.vScroll) *
+              clamp(
+                Math.round(Math.abs(scroll.vScroll) * 120),
+                24,
+                Math.max(24, Math.round(state.deviceHeight * 0.65)),
+              );
+        const maxX = Math.max(0, state.deviceWidth - 1);
+        const maxY = Math.max(0, state.deviceHeight - 1);
+        const startX = clamp(Math.round(scroll.x - dx / 2), 0, maxX);
+        const endX = clamp(Math.round(scroll.x + dx / 2), 0, maxX);
+        const startY = clamp(Math.round(scroll.y - dy / 2), 0, maxY);
+        const endY = clamp(Math.round(scroll.y + dy / 2), 0, maxY);
+        if (startX === endX && startY === endY) return;
+        await sendDrag(transport, startX, startY, endX, endY, DRAG_DURATION_SEC, signal);
+      });
     }
     case "key": {
       if (input.action !== "down") return true;
       if (input.keycode === 4) {
         const y = Math.round(state.deviceHeight * 0.5);
-        const endX = Math.round(state.deviceWidth * 0.72);
+        const toX = Math.round(state.deviceWidth * 0.75);
         return enqueueInput(hub, (transport, signal) =>
-          sendPointerActions(
-            transport,
-            [
-              { type: "pointerMove", duration: 0, x: 4, y },
-              { type: "pointerDown", button: 0 },
-              { type: "pointerMove", duration: 220, x: endX, y },
-              { type: "pointerUp", button: 0 },
-            ],
-            signal,
-          ),
+          sendDrag(transport, 0, y, toX, y, DRAG_DURATION_SEC, signal),
         );
       }
       const hw = hardwareActionForKeycode(input.keycode);
@@ -988,6 +1006,7 @@ async function runHub(serial: string, hub: IosMirrorHub): Promise<void> {
         transport,
         deviceWidth: direct.deviceWidth,
         deviceHeight: direct.deviceHeight,
+        scrollScheduled: false,
         inputChain: Promise.resolve(),
       };
 
@@ -1055,6 +1074,7 @@ async function runHub(serial: string, hub: IosMirrorHub): Promise<void> {
       transport,
       deviceWidth,
       deviceHeight,
+      scrollScheduled: false,
       inputChain: Promise.resolve(),
     };
 

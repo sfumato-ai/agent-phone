@@ -278,35 +278,38 @@ test("streams MJPEG frames, shares one hub, replays latest frame, translates all
     ),
   );
 
-  // Verify pointer actions: tap, drag, scroll, BACK left-edge swipe.
+  // Verify pointer actions: only tap uses fast /actions.
   const actionBodies = calls
     .filter((c) => c.path.endsWith("/actions"))
     .map((c) => (c.body.actions as { actions: Record<string, unknown>[] }[])[0]?.actions);
-  expect(actionBodies).toHaveLength(4);
-  expect(actionBodies[0]).toEqual([
-    { type: "pointerMove", duration: 0, x: 195, y: 422 },
-    { type: "pointerDown", button: 0 },
-    { type: "pointerUp", button: 0 },
-  ]);
-  expect(actionBodies[1]?.[0]).toEqual({ type: "pointerMove", duration: 0, x: 100, y: 600 });
-  expect(actionBodies[1]?.[2]).toMatchObject({ type: "pointerMove", x: 100, y: 200 });
-  expect(actionBodies[2]?.[0]).toEqual({ type: "pointerMove", duration: 0, x: 195, y: 542 });
-  expect(actionBodies[2]?.[2]).toEqual({ type: "pointerMove", duration: 180, x: 195, y: 302 });
-  expect(actionBodies[3]).toEqual([
-    { type: "pointerMove", duration: 0, x: 4, y: 422 },
-    { type: "pointerDown", button: 0 },
-    { type: "pointerMove", duration: 220, x: 281, y: 422 },
-    { type: "pointerUp", button: 0 },
+  expect(actionBodies).toEqual([
+    [
+      { type: "pointerMove", duration: 0, x: 195, y: 422 },
+      { type: "pointerDown", button: 0 },
+      { type: "pointerUp", button: 0 },
+    ],
   ]);
 
-  // Verify execute/sync calls: hardware buttons + setPasteboard (no RECENTS).
+  // Verify execute/sync calls: drag, scroll, hardware buttons, BACK edge-drag, and setPasteboard (no RECENTS).
   const execBodies = calls.filter((c) => c.path.endsWith("/execute/sync")).map((c) => c.body);
   expect(execBodies).toEqual([
+    {
+      script: "mobile: dragFromToForDuration",
+      args: [{ fromX: 100, fromY: 600, toX: 100, toY: 200, duration: 0.05 }],
+    },
+    {
+      script: "mobile: dragFromToForDuration",
+      args: [{ fromX: 195, fromY: 542, toX: 195, toY: 302, duration: 0.05 }],
+    },
     { script: "mobile: pressButton", args: [{ name: "home" }] },
     { script: "mobile: pressButton", args: [{ name: "volumeUp" }] },
     { script: "mobile: pressButton", args: [{ name: "volumeDown" }] },
     { script: "mobile: lock", args: [] },
     { script: "mobile: unlock", args: [] },
+    {
+      script: "mobile: dragFromToForDuration",
+      args: [{ fromX: 0, fromY: 422, toX: 293, toY: 422, duration: 0.05 }],
+    },
     {
       script: "mobile: setPasteboard",
       args: [{ content: "Clipboard text", contentType: "plaintext" }],
@@ -382,7 +385,11 @@ function ntohs(port: number): number {
 async function startMockUsbmuxMirror(
   socketPath: string,
   udid: string,
-  handler: (call: Call) => { status?: number; sessionId?: string | null; value: unknown },
+  handler: (
+    call: Call,
+  ) =>
+    | { status?: number; sessionId?: string | null; value: unknown }
+    | Promise<{ status?: number; sessionId?: string | null; value: unknown }>,
   mjpegRoutes?: Record<number, number>,
 ): Promise<{ wdaCalls: Call[]; connectPorts: number[]; stop: () => Promise<void> }> {
   const wdaCalls: Call[] = [];
@@ -391,7 +398,7 @@ async function startMockUsbmuxMirror(
   const httpServer: HttpServer = createHttpServer((req, res) => {
     const chunks: Buffer[] = [];
     req.on("data", (c) => chunks.push(c));
-    req.on("end", () => {
+    req.on("end", async () => {
       const raw = Buffer.concat(chunks).toString("utf8");
       const body = raw ? (JSON.parse(raw) as Record<string, unknown>) : {};
       const call: Call = {
@@ -400,7 +407,7 @@ async function startMockUsbmuxMirror(
         body,
       };
       wdaCalls.push(call);
-      const reply = handler(call);
+      const reply = await handler(call);
       const payload = JSON.stringify({
         ...(reply.sessionId !== undefined ? { sessionId: reply.sessionId } : {}),
         value: reply.value,
@@ -646,25 +653,25 @@ test("direct usbmuxd mirror streams MJPEG and delivers all inputs over WdaClient
       },
     });
 
-    // Verify tap, drag, scroll, and BACK left-edge swipe-back actions.
+    // Verify tap uses fast /actions while drag, scroll, and BACK use /wda/dragfromtoforduration.
     const actionBodies = mockMux.wdaCalls
       .filter((c) => c.path === "/session/direct-mirror-1/actions")
       .map((c) => (c.body.actions as { actions: Record<string, unknown>[] }[])[0]?.actions);
-    expect(actionBodies).toHaveLength(4);
-    expect(actionBodies[0]).toEqual([
-      { type: "pointerMove", duration: 0, x: 207, y: 448 },
-      { type: "pointerDown", button: 0 },
-      { type: "pointerUp", button: 0 },
+    expect(actionBodies).toEqual([
+      [
+        { type: "pointerMove", duration: 0, x: 207, y: 448 },
+        { type: "pointerDown", button: 0 },
+        { type: "pointerUp", button: 0 },
+      ],
     ]);
-    expect(actionBodies[1]?.[0]).toEqual({ type: "pointerMove", duration: 0, x: 100, y: 600 });
-    expect(actionBodies[1]?.[2]).toMatchObject({ type: "pointerMove", x: 100, y: 200 });
-    expect(actionBodies[2]?.[0]).toEqual({ type: "pointerMove", duration: 0, x: 207, y: 568 });
-    expect(actionBodies[2]?.[2]).toEqual({ type: "pointerMove", duration: 180, x: 207, y: 328 });
-    expect(actionBodies[3]).toEqual([
-      { type: "pointerMove", duration: 0, x: 4, y: 448 },
-      { type: "pointerDown", button: 0 },
-      { type: "pointerMove", duration: 220, x: 298, y: 448 },
-      { type: "pointerUp", button: 0 },
+
+    const dragBodies = mockMux.wdaCalls
+      .filter((c) => c.path === "/session/direct-mirror-1/wda/dragfromtoforduration")
+      .map((c) => c.body);
+    expect(dragBodies).toEqual([
+      { fromX: 100, fromY: 600, toX: 100, toY: 200, duration: 0.05 },
+      { fromX: 207, fromY: 568, toX: 207, toY: 328, duration: 0.05 },
+      { fromX: 0, fromY: 448, toX: 311, toY: 448, duration: 0.05 },
     ]);
 
     // Verify hardware key endpoints directly on WDA (HOME uses /wda/homescreen).
@@ -834,7 +841,8 @@ test("direct WDA bottom-edge upward swipe triggers POST /wda/homescreen and BACK
 
     await waitFor(
       () =>
-        mockMux.wdaCalls.filter((c) => c.path === "/session/direct-nav-1/actions").length >= 2 &&
+        mockMux.wdaCalls.filter((c) => c.path === "/session/direct-nav-1/wda/dragfromtoforduration")
+          .length >= 2 &&
         mockMux.wdaCalls.some((c) => c.method === "POST" && c.path === "/wda/homescreen"),
     );
 
@@ -844,21 +852,126 @@ test("direct WDA bottom-edge upward swipe triggers POST /wda/homescreen and BACK
     expect(homeCalls).toHaveLength(1);
     expect(homeCalls[0]?.body).toEqual({});
 
-    const actionBodies = mockMux.wdaCalls
-      .filter((c) => c.path === "/session/direct-nav-1/actions")
-      .map((c) => (c.body.actions as { actions: Record<string, unknown>[] }[])[0]?.actions);
-    expect(actionBodies).toHaveLength(2);
-    expect(actionBodies[0]?.[0]).toEqual({ type: "pointerMove", duration: 0, x: 100, y: 882 });
-    expect(actionBodies[0]?.[2]).toMatchObject({ type: "pointerMove", x: 320, y: 810 });
-    expect(actionBodies[1]).toEqual([
-      { type: "pointerMove", duration: 0, x: 4, y: 448 },
-      { type: "pointerDown", button: 0 },
-      { type: "pointerMove", duration: 220, x: 298, y: 448 },
-      { type: "pointerUp", button: 0 },
+    expect(mockMux.wdaCalls.filter((c) => c.path === "/session/direct-nav-1/actions")).toEqual([]);
+    const dragBodies = mockMux.wdaCalls
+      .filter((c) => c.path === "/session/direct-nav-1/wda/dragfromtoforduration")
+      .map((c) => c.body);
+    expect(dragBodies).toEqual([
+      { fromX: 100, fromY: 882, toX: 320, toY: 810, duration: 0.05 },
+      { fromX: 0, fromY: 448, toX: 311, toY: 448, duration: 0.05 },
     ]);
 
     unsub();
   } finally {
+    iosMirror.stopAll();
+    await mockMux.stop();
+  }
+});
+
+test("coalesces rapid scroll inputs into a single clamped drag while a drag is in flight", async () => {
+  const udid = "00008110-001234567890009C";
+  const serial = `ios:${udid}`;
+  const sockPath = join(cacheDir, "usbmuxd-mirror-scroll");
+
+  delete process.env.AGENT_PHONE_APPIUM_URL;
+  process.env.AGENT_PHONE_USBMUX_SOCKET = sockPath;
+
+  let releaseFirstDrag: (() => void) | undefined;
+  let dragCallCount = 0;
+  const firstDragStarted = new Promise<void>((resolve) => {
+    releaseFirstDrag = resolve;
+  });
+  let unblockFirstDrag: (() => void) | undefined;
+  const firstDragGate = new Promise<void>((resolve) => {
+    unblockFirstDrag = resolve;
+  });
+
+  const mockMux = await startMockUsbmuxMirror(sockPath, udid, async (call) => {
+    if (call.method === "GET" && call.path === "/status") {
+      return { sessionId: "direct-scroll-1", value: { ready: true } };
+    }
+    if (call.path === "/session/direct-scroll-1/appium/settings") {
+      return { value: {} };
+    }
+    if (call.path === "/session/direct-scroll-1/window/size") {
+      return { value: { width: 414, height: 896 } };
+    }
+    if (call.method === "GET" && call.path === "/screenshot") {
+      return { value: Buffer.from(JPEG_FRAME_1).toString("base64") };
+    }
+    if (call.path === "/session/direct-scroll-1/wda/dragfromtoforduration") {
+      dragCallCount += 1;
+      if (dragCallCount === 1) {
+        releaseFirstDrag?.();
+        await firstDragGate;
+      }
+      return { value: null };
+    }
+    return { value: null };
+  });
+
+  try {
+    const events: MirrorEvent[] = [];
+    const unsub = iosMirror.subscribe(serial, (ev) => events.push(ev));
+    await waitFor(() => events.some((e) => e.kind === "meta"));
+
+    // Burst 1: 3 synchronous scroll frames coalesce into one drag (vScroll = -1.5 -> dy = -180).
+    for (let i = 0; i < 3; i++) {
+      iosMirror.sendInput(serial, {
+        kind: "scroll",
+        x: 207,
+        y: 448,
+        width: 414,
+        height: 896,
+        hScroll: 0,
+        vScroll: -0.5,
+      });
+    }
+
+    // Wait until Burst 1's drag is actively in flight on WDA.
+    await firstDragStarted;
+
+    // Burst 2: 15 rapid wheel frames arrive while Burst 1 is in flight -> merge into ONE clamped follow-up drag.
+    for (let i = 0; i < 15; i++) {
+      iosMirror.sendInput(serial, {
+        kind: "scroll",
+        x: 207,
+        y: 448,
+        width: 414,
+        height: 896,
+        hScroll: 0,
+        vScroll: -1,
+      });
+    }
+
+    unblockFirstDrag?.();
+    await waitFor(
+      () =>
+        mockMux.wdaCalls.filter(
+          (c) => c.path === "/session/direct-scroll-1/wda/dragfromtoforduration",
+        ).length >= 2,
+    );
+    await Bun.sleep(30);
+
+    const dragBodies = mockMux.wdaCalls
+      .filter((c) => c.path === "/session/direct-scroll-1/wda/dragfromtoforduration")
+      .map((c) => c.body);
+    // 18 total scroll inputs produced exactly 2 WDA drags (1 initial + 1 clamped follow-up).
+    const maxDy = Math.round(896 * 0.65);
+    expect(dragBodies).toEqual([
+      { fromX: 207, fromY: 538, toX: 207, toY: 358, duration: 0.05 },
+      {
+        fromX: 207,
+        fromY: Math.round(448 + maxDy / 2),
+        toX: 207,
+        toY: Math.round(448 - maxDy / 2),
+        duration: 0.05,
+      },
+    ]);
+
+    unsub();
+  } finally {
+    unblockFirstDrag?.();
     iosMirror.stopAll();
     await mockMux.stop();
   }

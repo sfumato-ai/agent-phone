@@ -452,20 +452,30 @@ test("watch server discovers iOS simulators, streams JPEG frames over WS, and fo
 
     await waitFor(
       () =>
-        appiumCalls.filter((c) => c.path.endsWith("/actions")).length >= 2 &&
-        appiumCalls.some(
-          (c) => c.path.endsWith("/execute/sync") && c.body.script === "mobile: pressButton",
-        ),
+        appiumCalls.filter((c) => c.path.endsWith("/actions")).length >= 1 &&
+        appiumCalls.filter((c) => c.path.endsWith("/execute/sync")).length >= 2,
     );
 
     const actionPayloads = appiumCalls
       .filter((c) => c.path.endsWith("/actions"))
       .map((c) => (c.body.actions as { actions: Record<string, unknown>[] }[])[0]?.actions);
-    expect(actionPayloads[1]).toEqual([
-      { type: "pointerMove", duration: 0, x: 4, y: 422 },
-      { type: "pointerDown", button: 0 },
-      { type: "pointerMove", duration: 220, x: 281, y: 422 },
-      { type: "pointerUp", button: 0 },
+    expect(actionPayloads).toEqual([
+      [
+        { type: "pointerMove", duration: 0, x: 195, y: 422 },
+        { type: "pointerDown", button: 0 },
+        { type: "pointerUp", button: 0 },
+      ],
+    ]);
+
+    const execPayloads = appiumCalls
+      .filter((c) => c.path.endsWith("/execute/sync"))
+      .map((c) => c.body);
+    expect(execPayloads).toEqual([
+      { script: "mobile: pressButton", args: [{ name: "home" }] },
+      {
+        script: "mobile: dragFromToForDuration",
+        args: [{ fromX: 0, fromY: 422, toX: 293, toY: 422, duration: 0.05 }],
+      },
     ]);
 
     const appJs = await (await fetch(`${base}/app.js`)).text();
