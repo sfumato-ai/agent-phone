@@ -1,7 +1,15 @@
+import type { Socket } from "node:net";
 import { parseDeviceTarget } from "./devices";
 import * as env from "./env";
-import { buildIosCapabilities } from "./ios";
+import {
+  allocateIosPorts,
+  buildIosCapabilities,
+  openMjpegSocket,
+  shouldTryDirectWda,
+  usbmuxSocketPath,
+} from "./ios";
 import type { MirrorEvent, MirrorInput, MirrorPacket } from "./types";
+import { connectTcp, connectUsbPort, WdaClient, WdaHttpError } from "./usbmux";
 
 const ELEMENT_ID_KEY = "element-6066-11e4-a52e-4f735466cecf";
 const PACKET_FLAG_KEY_FRAME = 1n << 62n;
@@ -43,10 +51,14 @@ type ActiveTouch = {
   downAt: number;
 };
 
+type MirrorTransport =
+  | { kind: "direct"; client: WdaClient; prefix: string }
+  | { kind: "appium"; endpoint: string };
+
 type StreamingState = {
   phase: "streaming";
   abort: AbortController;
-  endpoint: string;
+  transport: MirrorTransport;
   deviceWidth: number;
   deviceHeight: number;
   touch?: ActiveTouch;
@@ -63,6 +75,7 @@ type IosMirrorHub = {
   subscribers: Set<Subscriber>;
   meta?: MetaPacket;
   latestFrame?: FramePacket;
+  directClient?: WdaClient;
   endpoint?: string;
   sessionDeleted: boolean;
 };
@@ -242,104 +255,159 @@ function keycodeToText(keycode: number, meta: number): string | null {
   return null;
 }
 
-function hardwareActionForKeycode(keycode: number): { script: string; args: unknown[] } | null {
+type HardwareAction =
+  | { kind: "button"; name: "home" | "volumeUp" | "volumeDown" }
+  | { kind: "lock" }
+  | { kind: "unlock" };
+
+function hardwareActionForKeycode(keycode: number): HardwareAction | null {
   switch (keycode) {
     case 3:
-      return { script: "mobile: pressButton", args: [{ name: "home" }] };
+      return { kind: "button", name: "home" };
     case 24:
-      return { script: "mobile: pressButton", args: [{ name: "volumeUp" }] };
+      return { kind: "button", name: "volumeUp" };
     case 25:
-      return { script: "mobile: pressButton", args: [{ name: "volumeDown" }] };
+      return { kind: "button", name: "volumeDown" };
     case 223:
-      return { script: "mobile: lock", args: [] };
+      return { kind: "lock" };
     case 224:
-      return { script: "mobile: unlock", args: [] };
+      return { kind: "unlock" };
     default:
       return null;
   }
 }
 
+async function sendHardwareAction(
+  transport: MirrorTransport,
+  action: HardwareAction,
+  signal: AbortSignal,
+): Promise<void> {
+  if (transport.kind === "direct") {
+    if (action.kind === "button") {
+      await transport.client.request(
+        "POST",
+        `${transport.prefix}/wda/pressButton`,
+        { name: action.name },
+        15_000,
+      );
+    } else if (action.kind === "lock") {
+      await transport.client.request("POST", `${transport.prefix}/wda/lock`, {}, 15_000);
+    } else {
+      await transport.client.request("POST", `${transport.prefix}/wda/unlock`, {}, 15_000);
+    }
+    return;
+  }
+
+  const body =
+    action.kind === "button"
+      ? { script: "mobile: pressButton", args: [{ name: action.name }] }
+      : action.kind === "lock"
+        ? { script: "mobile: lock", args: [] }
+        : { script: "mobile: unlock", args: [] };
+  await appiumRequest(`${transport.endpoint}/execute/sync`, "POST", body, 15_000, signal);
+}
+
 async function sendPointerActions(
-  endpoint: string,
+  transport: MirrorTransport,
   actions: Record<string, unknown>[],
   signal: AbortSignal,
 ): Promise<void> {
-  await appiumRequest(
-    `${endpoint}/actions`,
-    "POST",
-    {
-      actions: [
-        {
-          type: "pointer",
-          id: "finger",
-          parameters: { pointerType: "touch" },
-          actions,
-        },
-      ],
-    },
-    15_000,
-    signal,
-  );
+  const payload = {
+    actions: [
+      {
+        type: "pointer",
+        id: "finger",
+        parameters: { pointerType: "touch" },
+        actions,
+      },
+    ],
+  };
+  if (transport.kind === "direct") {
+    await transport.client.request("POST", `${transport.prefix}/actions`, payload, 15_000);
+    return;
+  }
+  await appiumRequest(`${transport.endpoint}/actions`, "POST", payload, 15_000, signal);
 }
 
 async function sendTextInput(
-  endpoint: string,
+  transport: MirrorTransport,
   text: string,
   fallbackPasteboard: boolean,
   signal: AbortSignal,
 ): Promise<void> {
   let activeId: string | undefined;
   try {
-    const active = await appiumRequest<Record<string, unknown>>(
-      `${endpoint}/element/active`,
-      "GET",
-      undefined,
-      10_000,
-      signal,
-    );
+    const active =
+      transport.kind === "direct"
+        ? (
+            await transport.client.request<Record<string, unknown>>(
+              "GET",
+              `${transport.prefix}/element/active`,
+              undefined,
+              10_000,
+            )
+          ).value
+        : await appiumRequest<Record<string, unknown>>(
+            `${transport.endpoint}/element/active`,
+            "GET",
+            undefined,
+            10_000,
+            signal,
+          );
     const id = active?.[ELEMENT_ID_KEY];
     if (typeof id === "string" && id.length > 0) activeId = id;
   } catch (error) {
-    if (!(error instanceof AppiumHttpError && error.code === "no such element")) {
+    const isNoSuchElement =
+      (error instanceof AppiumHttpError || error instanceof WdaHttpError) &&
+      error.code === "no such element";
+    if (!isNoSuchElement) {
       if (!fallbackPasteboard) return;
     }
   }
 
   if (activeId) {
-    await appiumRequest(
-      `${endpoint}/element/${encodeURIComponent(activeId)}/value`,
-      "POST",
-      { text },
-      15_000,
-      signal,
-    );
+    const path = `/element/${encodeURIComponent(activeId)}/value`;
+    if (transport.kind === "direct") {
+      await transport.client.request("POST", `${transport.prefix}${path}`, { text }, 15_000);
+    } else {
+      await appiumRequest(`${transport.endpoint}${path}`, "POST", { text }, 15_000, signal);
+    }
     return;
   }
 
   if (fallbackPasteboard) {
-    await appiumRequest(
-      `${endpoint}/execute/sync`,
-      "POST",
-      {
-        script: "mobile: setPasteboard",
-        args: [{ content: text, contentType: "plaintext" }],
-      },
-      15_000,
-      signal,
-    );
+    if (transport.kind === "direct") {
+      await transport.client.request(
+        "POST",
+        `${transport.prefix}/wda/setPasteboard`,
+        { content: Buffer.from(text, "utf8").toString("base64"), contentType: "plaintext" },
+        15_000,
+      );
+    } else {
+      await appiumRequest(
+        `${transport.endpoint}/execute/sync`,
+        "POST",
+        {
+          script: "mobile: setPasteboard",
+          args: [{ content: text, contentType: "plaintext" }],
+        },
+        15_000,
+        signal,
+      );
+    }
   }
 }
 
 function enqueueInput(
   hub: IosMirrorHub,
-  task: (endpoint: string, signal: AbortSignal) => Promise<void>,
+  task: (transport: MirrorTransport, signal: AbortSignal) => Promise<void>,
 ): boolean {
   if (hub.state.phase !== "streaming") return false;
   const state = hub.state;
   state.inputChain = state.inputChain
     .then(async () => {
       if (hub.state !== state || state.abort.signal.aborted) return;
-      await task(state.endpoint, state.abort.signal);
+      await task(state.transport, state.abort.signal);
     })
     .catch(() => {});
   return true;
@@ -387,9 +455,9 @@ export function sendInput(serial: string, input: MirrorInput): boolean {
 
       const dist = Math.hypot(pt.x - touch.downX, pt.y - touch.downY);
       if (dist < TAP_SLOP_PT) {
-        return enqueueInput(hub, (endpoint, signal) =>
+        return enqueueInput(hub, (transport, signal) =>
           sendPointerActions(
-            endpoint,
+            transport,
             [
               { type: "pointerMove", duration: 0, x: pt.x, y: pt.y },
               { type: "pointerDown", button: 0 },
@@ -400,9 +468,9 @@ export function sendInput(serial: string, input: MirrorInput): boolean {
         );
       }
       const duration = clamp(Date.now() - touch.downAt, 100, 1_000);
-      return enqueueInput(hub, (endpoint, signal) =>
+      return enqueueInput(hub, (transport, signal) =>
         sendPointerActions(
-          endpoint,
+          transport,
           [
             { type: "pointerMove", duration: 0, x: touch.downX, y: touch.downY },
             { type: "pointerDown", button: 0 },
@@ -447,9 +515,9 @@ export function sendInput(serial: string, input: MirrorInput): boolean {
       const startY = clamp(Math.round(pt.y - dy / 2), 0, maxY);
       const endY = clamp(Math.round(pt.y + dy / 2), 0, maxY);
       if (startX === endX && startY === endY) return true;
-      return enqueueInput(hub, (endpoint, signal) =>
+      return enqueueInput(hub, (transport, signal) =>
         sendPointerActions(
-          endpoint,
+          transport,
           [
             { type: "pointerMove", duration: 0, x: startX, y: startY },
             { type: "pointerDown", button: 0 },
@@ -464,14 +532,12 @@ export function sendInput(serial: string, input: MirrorInput): boolean {
       if (input.action !== "down") return true;
       const hw = hardwareActionForKeycode(input.keycode);
       if (hw) {
-        return enqueueInput(hub, (endpoint, signal) =>
-          appiumRequest(`${endpoint}/execute/sync`, "POST", hw, 15_000, signal).then(() => {}),
-        );
+        return enqueueInput(hub, (transport, signal) => sendHardwareAction(transport, hw, signal));
       }
       const text = keycodeToText(input.keycode, input.meta);
       if (text !== null) {
-        return enqueueInput(hub, (endpoint, signal) =>
-          sendTextInput(endpoint, text, false, signal),
+        return enqueueInput(hub, (transport, signal) =>
+          sendTextInput(transport, text, false, signal),
         );
       }
       return true;
@@ -479,8 +545,8 @@ export function sendInput(serial: string, input: MirrorInput): boolean {
     case "text":
     case "paste": {
       if (!input.text) return true;
-      return enqueueInput(hub, (endpoint, signal) =>
-        sendTextInput(endpoint, input.text, true, signal),
+      return enqueueInput(hub, (transport, signal) =>
+        sendTextInput(transport, input.text, true, signal),
       );
     }
   }
@@ -551,6 +617,10 @@ function closeHub(serial: string, hub: IosMirrorHub): void {
   if (prev.phase === "starting" || prev.phase === "streaming") {
     prev.abort.abort();
   }
+  if (hub.directClient) {
+    hub.directClient.close();
+    hub.directClient = undefined;
+  }
   deleteSessionOnce(hub);
   if (hubs.get(serial) === hub) hubs.delete(serial);
 }
@@ -619,9 +689,85 @@ async function streamMjpeg(
   }
 }
 
+async function streamDirectMjpeg(
+  hub: IosMirrorHub,
+  udid: string,
+  physical: boolean,
+  mjpegServerPort: number,
+  startMs: number,
+  hubSignal: AbortSignal,
+): Promise<void> {
+  let socket: Socket;
+  try {
+    socket = await openMjpegSocket(udid, physical, mjpegServerPort, 800);
+  } catch {
+    return;
+  }
+
+  if (isClosed(hub) || hubSignal.aborted) {
+    socket.destroy();
+    return;
+  }
+
+  socket.setNoDelay(true);
+
+  await new Promise<void>((resolve) => {
+    let done = false;
+    let gotFrame = false;
+
+    const finish = () => {
+      if (done) return;
+      done = true;
+      clearTimeout(firstFrameTimer);
+      hubSignal.removeEventListener("abort", onAbort);
+      socket.off("data", onData);
+      socket.off("error", onError);
+      socket.off("end", onEnd);
+      socket.off("close", onClose);
+      socket.destroy();
+      resolve();
+    };
+
+    const feed = createMjpegParser((jpeg) => {
+      if (!gotFrame) {
+        gotFrame = true;
+        clearTimeout(firstFrameTimer);
+      }
+      emitFrame(hub, jpeg, startMs);
+    });
+
+    const onAbort = () => finish();
+    const onError = () => finish();
+    const onEnd = () => finish();
+    const onClose = () => finish();
+    const onData = (chunk: Buffer) => {
+      if (done || isClosed(hub) || hubSignal.aborted) {
+        finish();
+        return;
+      }
+      try {
+        feed(chunk);
+      } catch {
+        finish();
+      }
+    };
+
+    const firstFrameTimer = setTimeout(() => {
+      if (!gotFrame) finish();
+    }, MJPEG_FIRST_FRAME_TIMEOUT_MS);
+
+    hubSignal.addEventListener("abort", onAbort, { once: true });
+    socket.on("data", onData);
+    socket.on("error", onError);
+    socket.on("end", onEnd);
+    socket.on("close", onClose);
+    socket.write("GET / HTTP/1.1\r\nHost: localhost\r\n\r\n");
+  });
+}
+
 async function pollScreenshots(
   hub: IosMirrorHub,
-  endpoint: string,
+  transport: MirrorTransport,
   startMs: number,
   signal: AbortSignal,
 ): Promise<void> {
@@ -629,13 +775,16 @@ async function pollScreenshots(
   while (!isClosed(hub) && !signal.aborted) {
     const started = performance.now();
     try {
-      const encoded = await appiumRequest<string>(
-        `${endpoint}/screenshot`,
-        "GET",
-        undefined,
-        10_000,
-        signal,
-      );
+      const encoded =
+        transport.kind === "direct"
+          ? (await transport.client.request<string>("GET", "/screenshot", undefined, 10_000)).value
+          : await appiumRequest<string>(
+              `${transport.endpoint}/screenshot`,
+              "GET",
+              undefined,
+              10_000,
+              signal,
+            );
       if (isClosed(hub) || signal.aborted) return;
       if (typeof encoded === "string" && encoded.length > 0) {
         const bytes = new Uint8Array(Buffer.from(encoded, "base64"));
@@ -654,6 +803,100 @@ async function pollScreenshots(
   }
 }
 
+type DirectMirrorStart = {
+  client: WdaClient;
+  prefix: string;
+  deviceWidth: number;
+  deviceHeight: number;
+  mjpegServerPort: number;
+};
+
+async function startDirectMirror(
+  hub: IosMirrorHub,
+  udid: string,
+  physical: boolean,
+): Promise<DirectMirrorStart> {
+  const { wdaLocalPort, mjpegServerPort } = await allocateIosPorts(udid);
+  if (isClosed(hub)) throw new Error("mirror_closed");
+
+  const socket = physical
+    ? await connectUsbPort(udid, 8100, usbmuxSocketPath(), 1_000)
+    : await connectTcp("127.0.0.1", wdaLocalPort, 500);
+
+  if (isClosed(hub)) {
+    socket.destroy();
+    throw new Error("mirror_closed");
+  }
+
+  const client = new WdaClient(socket);
+  hub.directClient = client;
+
+  try {
+    const status = await client.request<Record<string, unknown>>(
+      "GET",
+      "/status",
+      undefined,
+      1_500,
+    );
+    let sessionId =
+      status.sessionId ||
+      (typeof status.value?.sessionId === "string" && status.value.sessionId
+        ? status.value.sessionId
+        : undefined);
+    if (!sessionId) {
+      const created = await client.request<{ sessionId?: string }>(
+        "POST",
+        "/session",
+        { capabilities: { alwaysMatch: {} } },
+        15_000,
+      );
+      sessionId = created.sessionId || created.value?.sessionId;
+      if (!sessionId) throw new Error("WDA returned no session ID.");
+    }
+
+    const prefix = `/session/${encodeURIComponent(sessionId)}`;
+    await client
+      .request(
+        "POST",
+        `${prefix}/appium/settings`,
+        {
+          settings: {
+            waitForIdleTimeout: 0,
+            animationCoolOffTimeout: 0,
+            mjpegServerFramerate: 30,
+            mjpegServerScreenshotQuality: 50,
+          },
+        },
+        3_000,
+      )
+      .catch(() => {});
+
+    if (isClosed(hub)) throw new Error("mirror_closed");
+
+    const size = (
+      await client.request<{ width?: number; height?: number }>(
+        "GET",
+        `${prefix}/window/size`,
+        undefined,
+        5_000,
+      )
+    ).value;
+    if (isClosed(hub)) throw new Error("mirror_closed");
+
+    const deviceWidth = Math.round(size?.width ?? 0);
+    const deviceHeight = Math.round(size?.height ?? 0);
+    if (deviceWidth <= 0 || deviceHeight <= 0) {
+      throw new Error("WDA returned invalid window dimensions.");
+    }
+
+    return { client, prefix, deviceWidth, deviceHeight, mjpegServerPort };
+  } catch (error) {
+    if (hub.directClient === client) hub.directClient = undefined;
+    client.close();
+    throw error;
+  }
+}
+
 async function runHub(serial: string, hub: IosMirrorHub): Promise<void> {
   if (hub.state.phase !== "starting") return;
   const abort = hub.state.abort;
@@ -664,8 +907,62 @@ async function runHub(serial: string, hub: IosMirrorHub): Promise<void> {
       throw new Error(`Not an iOS target: ${serial}`);
     }
 
+    const physical = target.kind === "usb";
+
+    let direct: DirectMirrorStart | undefined;
+    if (shouldTryDirectWda()) {
+      try {
+        direct = await startDirectMirror(hub, target.udid, physical);
+      } catch {
+        if (isClosed(hub)) return;
+        // Fall back transparently to Appium when direct WDA is unavailable.
+      }
+    }
+
+    if (direct) {
+      if (isClosed(hub)) return;
+      const transport: MirrorTransport = {
+        kind: "direct",
+        client: direct.client,
+        prefix: direct.prefix,
+      };
+      hub.state = {
+        phase: "streaming",
+        abort,
+        transport,
+        deviceWidth: direct.deviceWidth,
+        deviceHeight: direct.deviceHeight,
+        inputChain: Promise.resolve(),
+      };
+
+      const meta: MetaPacket = {
+        kind: "meta",
+        codec: "jpeg",
+        width: direct.deviceWidth,
+        height: direct.deviceHeight,
+        deviceWidth: direct.deviceWidth,
+        deviceHeight: direct.deviceHeight,
+      };
+      hub.meta = meta;
+      broadcast(hub, meta);
+
+      const startMs = performance.now();
+      await streamDirectMjpeg(
+        hub,
+        target.udid,
+        physical,
+        direct.mjpegServerPort,
+        startMs,
+        abort.signal,
+      );
+      if (!isClosed(hub) && !abort.signal.aborted) {
+        await pollScreenshots(hub, transport, startMs, abort.signal);
+      }
+      return;
+    }
+
     const base = env.appiumUrl();
-    const caps = await buildIosCapabilities(target.udid, target.kind === "usb");
+    const caps = await buildIosCapabilities(target.udid, physical);
     if (isClosed(hub)) return;
 
     const session = await appiumRequest<{
@@ -695,10 +992,11 @@ async function runHub(serial: string, hub: IosMirrorHub): Promise<void> {
       throw new Error("Appium returned invalid window dimensions.");
     }
 
+    const transport: MirrorTransport = { kind: "appium", endpoint };
     hub.state = {
       phase: "streaming",
       abort,
-      endpoint,
+      transport,
       deviceWidth,
       deviceHeight,
       inputChain: Promise.resolve(),
@@ -726,7 +1024,7 @@ async function runHub(serial: string, hub: IosMirrorHub): Promise<void> {
       await streamMjpeg(hub, mjpegPort, startMs, abort.signal);
     }
     if (!isClosed(hub) && !abort.signal.aborted) {
-      await pollScreenshots(hub, endpoint, startMs, abort.signal);
+      await pollScreenshots(hub, transport, startMs, abort.signal);
     }
   } catch (error) {
     if (isClosed(hub)) return;

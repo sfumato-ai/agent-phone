@@ -1,10 +1,13 @@
 import { afterEach, beforeEach, expect, test } from "bun:test";
 import { mkdtemp, rm } from "node:fs/promises";
+import { createServer as createHttpServer, type Server as HttpServer } from "node:http";
+import { createConnection, createServer, type Server, type Socket } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { allocateIosPorts } from "../src/ios";
 import * as iosMirror from "../src/ios-mirror";
 import type { MirrorEvent } from "../src/types";
+import { encodeXmlPlist, parseXmlPlist } from "../src/usbmux";
 
 const ELEMENT_ID_KEY = "element-6066-11e4-a52e-4f735466cecf";
 const PACKET_FLAG_KEY_FRAME = 1n << 62n;
@@ -18,6 +21,9 @@ const PNG_FRAME = Buffer.from(
 const savedEnv = {
   appiumUrl: process.env.AGENT_PHONE_APPIUM_URL,
   xdgCache: process.env.XDG_CACHE_HOME,
+  usbmuxSocket: process.env.AGENT_PHONE_USBMUX_SOCKET,
+  wdaSocket: process.env.AGENT_PHONE_WDA_SOCKET,
+  iosDirect: process.env.AGENT_PHONE_IOS_DIRECT,
 };
 
 type Call = { method: string; path: string; body: Record<string, unknown> };
@@ -92,6 +98,12 @@ afterEach(async () => {
   else process.env.AGENT_PHONE_APPIUM_URL = savedEnv.appiumUrl;
   if (savedEnv.xdgCache === undefined) delete process.env.XDG_CACHE_HOME;
   else process.env.XDG_CACHE_HOME = savedEnv.xdgCache;
+  if (savedEnv.usbmuxSocket === undefined) delete process.env.AGENT_PHONE_USBMUX_SOCKET;
+  else process.env.AGENT_PHONE_USBMUX_SOCKET = savedEnv.usbmuxSocket;
+  if (savedEnv.wdaSocket === undefined) delete process.env.AGENT_PHONE_WDA_SOCKET;
+  else process.env.AGENT_PHONE_WDA_SOCKET = savedEnv.wdaSocket;
+  if (savedEnv.iosDirect === undefined) delete process.env.AGENT_PHONE_IOS_DIRECT;
+  else process.env.AGENT_PHONE_IOS_DIRECT = savedEnv.iosDirect;
   await rm(cacheDir, { recursive: true, force: true });
 });
 
@@ -345,4 +357,395 @@ test("falls back automatically to WDA /screenshot polling when MJPEG server is u
   unsub();
   expect(iosMirror.activeCount()).toBe(0);
   await waitFor(() => calls.some((c) => c.method === "DELETE" && c.path === `/session/${udid}`));
+});
+
+function framePlist(xml: string, tag = 1): Buffer {
+  const body = Buffer.from(xml, "utf8");
+  const header = Buffer.alloc(16);
+  header.writeUInt32LE(16 + body.length, 0);
+  header.writeUInt32LE(1, 4);
+  header.writeUInt32LE(8, 8);
+  header.writeUInt32LE(tag, 12);
+  return Buffer.concat([header, body]);
+}
+
+function ntohs(port: number): number {
+  return ((port & 0xff) << 8) | ((port >> 8) & 0xff);
+}
+
+async function startMockUsbmuxMirror(
+  socketPath: string,
+  udid: string,
+  handler: (call: Call) => { status?: number; sessionId?: string | null; value: unknown },
+  mjpegRoutes?: Record<number, number>,
+): Promise<{ wdaCalls: Call[]; connectPorts: number[]; stop: () => Promise<void> }> {
+  const wdaCalls: Call[] = [];
+  const connectPorts: number[] = [];
+
+  const httpServer: HttpServer = createHttpServer((req, res) => {
+    const chunks: Buffer[] = [];
+    req.on("data", (c) => chunks.push(c));
+    req.on("end", () => {
+      const raw = Buffer.concat(chunks).toString("utf8");
+      const body = raw ? (JSON.parse(raw) as Record<string, unknown>) : {};
+      const call: Call = {
+        method: req.method ?? "GET",
+        path: req.url ?? "/",
+        body,
+      };
+      wdaCalls.push(call);
+      const reply = handler(call);
+      const payload = JSON.stringify({
+        ...(reply.sessionId !== undefined ? { sessionId: reply.sessionId } : {}),
+        value: reply.value,
+      });
+      res.writeHead(reply.status ?? 200, {
+        "Content-Type": "application/json",
+        "Content-Length": Buffer.byteLength(payload),
+      });
+      res.end(payload);
+    });
+  });
+  await new Promise<void>((resolve) => httpServer.listen(0, "127.0.0.1", resolve));
+  const addr = httpServer.address();
+  if (!addr || typeof addr === "string") throw new Error("unexpected address");
+  const wdaPort = addr.port;
+
+  const muxServer: Server = await new Promise((resolve, reject) => {
+    const srv = createServer((client) => {
+      let buf: Buffer = Buffer.alloc(0);
+      let tunneled = false;
+
+      const onData = (chunk: Buffer) => {
+        if (tunneled) return;
+        buf = buf.length ? Buffer.concat([buf, chunk]) : chunk;
+        if (buf.length < 16) return;
+        const total = buf.readUInt32LE(0);
+        if (buf.length < total) return;
+        const tag = buf.readUInt32LE(12);
+        const req = parseXmlPlist(buf.subarray(16, total).toString("utf8")) as Record<
+          string,
+          unknown
+        >;
+        const trailing = buf.subarray(total);
+        buf = Buffer.alloc(0);
+
+        if (req.MessageType === "ListDevices") {
+          const listXml = [
+            '<?xml version="1.0" encoding="UTF-8"?>',
+            '<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">',
+            `<plist version="1.0"><dict><key>DeviceList</key><array><dict><key>DeviceID</key><integer>9</integer><key>Properties</key><dict><key>ConnectionType</key><string>USB</string><key>DeviceID</key><integer>9</integer><key>SerialNumber</key><string>${udid.replaceAll("-", "")}</string></dict></dict></array></dict></plist>`,
+          ].join("\n");
+          client.write(framePlist(listXml, tag));
+          return;
+        }
+        if (req.MessageType === "Connect") {
+          const devicePort = typeof req.PortNumber === "number" ? ntohs(req.PortNumber) : 0;
+          connectPorts.push(devicePort);
+          const targetPort = devicePort === 8100 ? wdaPort : mjpegRoutes?.[devicePort];
+          if (!targetPort) {
+            client.write(framePlist(encodeXmlPlist({ MessageType: "Result", Number: 3 }), tag));
+            return;
+          }
+          const upstream = createConnection({ host: "127.0.0.1", port: targetPort }, () => {
+            tunneled = true;
+            client.off("data", onData);
+            client.write(framePlist(encodeXmlPlist({ MessageType: "Result", Number: 0 }), tag));
+            if (trailing.length > 0) upstream.write(trailing);
+            client.pipe(upstream);
+            upstream.pipe(client);
+          });
+          upstream.on("error", () => {
+            client.write(framePlist(encodeXmlPlist({ MessageType: "Result", Number: 3 }), tag));
+            client.end();
+          });
+          client.on("close", () => upstream.destroy());
+        }
+      };
+      client.on("data", onData);
+    });
+    srv.on("error", reject);
+    srv.listen(socketPath, () => resolve(srv));
+  });
+
+  return {
+    wdaCalls,
+    connectPorts,
+    stop: async () => {
+      await new Promise<void>((resolve) => muxServer.close(() => resolve()));
+      await new Promise<void>((resolve) => httpServer.close(() => resolve()));
+    },
+  };
+}
+
+test("direct usbmuxd mirror streams MJPEG and delivers all inputs over WdaClient with zero Appium and warm session close", async () => {
+  const udid = "00008110-0012345678900099";
+  const serial = `ios:${udid}`;
+  const { mjpegServerPort } = await allocateIosPorts(udid);
+  const sockPath = join(cacheDir, "usbmuxd-mirror");
+
+  // Explicitly ensure no Appium server is configured.
+  delete process.env.AGENT_PHONE_APPIUM_URL;
+  process.env.AGENT_PHONE_USBMUX_SOCKET = sockPath;
+
+  let mjpegClient: Socket | undefined;
+  const mjpegTcp = createServer((conn) => {
+    mjpegClient = conn;
+    conn.once("data", () => {
+      conn.write(
+        Buffer.concat([
+          Buffer.from(
+            "HTTP/1.1 200 OK\r\nContent-Type: multipart/x-mixed-replace; boundary=BoundaryString\r\n\r\n",
+          ),
+          Buffer.from(mjpegPart(JPEG_FRAME_1)),
+        ]),
+      );
+    });
+  });
+  await new Promise<void>((resolve) => mjpegTcp.listen(0, "127.0.0.1", resolve));
+  const mjpegAddr = mjpegTcp.address();
+  if (!mjpegAddr || typeof mjpegAddr === "string") throw new Error("unexpected address");
+
+  let activeElement: Record<string, unknown> | null = { [ELEMENT_ID_KEY]: "wda-input" };
+  const mockMux = await startMockUsbmuxMirror(
+    sockPath,
+    udid,
+    (call) => {
+      if (call.method === "GET" && call.path === "/status") {
+        return { sessionId: "direct-mirror-1", value: { ready: true } };
+      }
+      if (call.path === "/session/direct-mirror-1/appium/settings") {
+        return { value: {} };
+      }
+      if (call.path === "/session/direct-mirror-1/window/size") {
+        return { value: { width: 414, height: 896 } };
+      }
+      if (call.path === "/session/direct-mirror-1/element/active") {
+        if (!activeElement) {
+          return {
+            status: 404,
+            value: { error: "no such element", message: "no active element" },
+          };
+        }
+        return { value: activeElement };
+      }
+      return { value: null };
+    },
+    { [mjpegServerPort]: mjpegAddr.port },
+  );
+
+  try {
+    const viewer1: MirrorEvent[] = [];
+    const unsub1 = iosMirror.subscribe(serial, (ev) => viewer1.push(ev));
+    await waitFor(() => viewer1.length >= 2);
+
+    expect(viewer1[0]).toEqual({
+      kind: "meta",
+      codec: "jpeg",
+      width: 414,
+      height: 896,
+      deviceWidth: 414,
+      deviceHeight: 896,
+    });
+    expect(viewer1[1]?.kind === "frame" ? viewer1[1].payload : null).toEqual(JPEG_FRAME_1);
+
+    // Push second MJPEG frame and verify late viewer gets cached meta + frame 2.
+    mjpegClient?.write(Buffer.from(mjpegPart(JPEG_FRAME_2)));
+    await waitFor(() => viewer1.length >= 3);
+    const viewer2: MirrorEvent[] = [];
+    const unsub2 = iosMirror.subscribe(serial, (ev) => viewer2.push(ev));
+    expect(iosMirror.activeCount()).toBe(1);
+    expect(viewer2[1]?.kind === "frame" ? viewer2[1].payload : null).toEqual(JPEG_FRAME_2);
+
+    // Tap (scaled from 2x coordinates 828x1792 -> 414x896).
+    iosMirror.sendInput(serial, {
+      kind: "touch",
+      action: "down",
+      x: 414,
+      y: 896,
+      width: 828,
+      height: 1792,
+    });
+    iosMirror.sendInput(serial, {
+      kind: "touch",
+      action: "up",
+      x: 414,
+      y: 896,
+      width: 828,
+      height: 1792,
+    });
+
+    // Drag.
+    iosMirror.sendInput(serial, {
+      kind: "touch",
+      action: "down",
+      x: 100,
+      y: 600,
+      width: 414,
+      height: 896,
+    });
+    iosMirror.sendInput(serial, {
+      kind: "touch",
+      action: "up",
+      x: 100,
+      y: 200,
+      width: 414,
+      height: 896,
+    });
+
+    // Scroll.
+    iosMirror.sendInput(serial, {
+      kind: "scroll",
+      x: 207,
+      y: 448,
+      width: 414,
+      height: 896,
+      hScroll: 0,
+      vScroll: -2,
+    });
+
+    // Hardware keys + ignored Android keys + printable key + text + paste.
+    for (const keycode of [3, 24, 25, 223, 224, 4, 187]) {
+      iosMirror.sendInput(serial, { kind: "key", action: "down", keycode, meta: 0 });
+      iosMirror.sendInput(serial, { kind: "key", action: "up", keycode, meta: 0 });
+    }
+    iosMirror.sendInput(serial, { kind: "key", action: "down", keycode: 29, meta: 1 }); // 'A'
+    iosMirror.sendInput(serial, { kind: "text", text: "Direct Text" });
+    iosMirror.sendInput(serial, { kind: "paste", text: "Hello WDA" });
+    await waitFor(() =>
+      mockMux.wdaCalls.some(
+        (c) =>
+          c.path === "/session/direct-mirror-1/element/wda-input/value" &&
+          c.body.text === "Hello WDA",
+      ),
+    );
+
+    // Paste with no active element -> base64 /wda/setPasteboard.
+    activeElement = null;
+    iosMirror.sendInput(serial, { kind: "paste", text: "Clipboard WDA" });
+    await waitFor(() =>
+      mockMux.wdaCalls.some((c) => c.path === "/session/direct-mirror-1/wda/setPasteboard"),
+    );
+
+    // Verify settings applied on startup.
+    const settingsCall = mockMux.wdaCalls.find(
+      (c) => c.path === "/session/direct-mirror-1/appium/settings",
+    );
+    expect(settingsCall?.body).toEqual({
+      settings: {
+        waitForIdleTimeout: 0,
+        animationCoolOffTimeout: 0,
+        mjpegServerFramerate: 30,
+        mjpegServerScreenshotQuality: 50,
+      },
+    });
+
+    // Verify tap, drag, scroll actions.
+    const actionBodies = mockMux.wdaCalls
+      .filter((c) => c.path === "/session/direct-mirror-1/actions")
+      .map((c) => (c.body.actions as { actions: Record<string, unknown>[] }[])[0]?.actions);
+    expect(actionBodies).toHaveLength(3);
+    expect(actionBodies[0]).toEqual([
+      { type: "pointerMove", duration: 0, x: 207, y: 448 },
+      { type: "pointerDown", button: 0 },
+      { type: "pointerUp", button: 0 },
+    ]);
+    expect(actionBodies[1]?.[0]).toEqual({ type: "pointerMove", duration: 0, x: 100, y: 600 });
+    expect(actionBodies[1]?.[2]).toMatchObject({ type: "pointerMove", x: 100, y: 200 });
+    expect(actionBodies[2]?.[0]).toEqual({ type: "pointerMove", duration: 0, x: 207, y: 568 });
+    expect(actionBodies[2]?.[2]).toEqual({ type: "pointerMove", duration: 180, x: 207, y: 328 });
+
+    // Verify hardware key endpoints directly on WDA.
+    const hwCalls = mockMux.wdaCalls
+      .filter(
+        (c) =>
+          c.path.endsWith("/wda/pressButton") ||
+          c.path.endsWith("/wda/lock") ||
+          c.path.endsWith("/wda/unlock"),
+      )
+      .map((c) => ({ path: c.path, body: c.body }));
+    expect(hwCalls).toEqual([
+      { path: "/session/direct-mirror-1/wda/pressButton", body: { name: "home" } },
+      { path: "/session/direct-mirror-1/wda/pressButton", body: { name: "volumeUp" } },
+      { path: "/session/direct-mirror-1/wda/pressButton", body: { name: "volumeDown" } },
+      { path: "/session/direct-mirror-1/wda/lock", body: {} },
+      { path: "/session/direct-mirror-1/wda/unlock", body: {} },
+    ]);
+
+    // Verify printable key, text, and paste-to-element calls.
+    const valueCalls = mockMux.wdaCalls
+      .filter((c) => c.path === "/session/direct-mirror-1/element/wda-input/value")
+      .map((c) => c.body);
+    expect(valueCalls).toEqual([{ text: "A" }, { text: "Direct Text" }, { text: "Hello WDA" }]);
+
+    // Verify pasteboard fallback encodes UTF-8 as base64.
+    const pasteboardCall = mockMux.wdaCalls.find(
+      (c) => c.path === "/session/direct-mirror-1/wda/setPasteboard",
+    );
+    expect(pasteboardCall?.body).toEqual({
+      content: Buffer.from("Clipboard WDA", "utf8").toString("base64"),
+      contentType: "plaintext",
+    });
+
+    // Unsubscribe both viewers: hub closes cleanly WITHOUT calling DELETE /session.
+    unsub1();
+    expect(iosMirror.activeCount()).toBe(1);
+    unsub2();
+    expect(iosMirror.activeCount()).toBe(0);
+    await Bun.sleep(30);
+    expect(mockMux.wdaCalls.some((c) => c.method === "DELETE")).toBe(false);
+    expect(mockMux.connectPorts).toEqual([8100, mjpegServerPort]);
+  } finally {
+    iosMirror.stopAll();
+    mjpegClient?.destroy();
+    await mockMux.stop();
+    await new Promise<void>((resolve) => mjpegTcp.close(() => resolve()));
+  }
+});
+
+test("direct usbmuxd mirror falls back to direct WdaClient GET /screenshot polling when MJPEG is refused", async () => {
+  const udid = "00008110-001234567890009A";
+  const serial = `ios:${udid}`;
+  const sockPath = join(cacheDir, "usbmuxd-mirror-fb");
+  let shotCount = 0;
+
+  delete process.env.AGENT_PHONE_APPIUM_URL;
+  process.env.AGENT_PHONE_USBMUX_SOCKET = sockPath;
+
+  const mockMux = await startMockUsbmuxMirror(sockPath, udid, (call) => {
+    if (call.method === "GET" && call.path === "/status") {
+      return { sessionId: "direct-fb-1", value: { ready: true } };
+    }
+    if (call.path === "/session/direct-fb-1/appium/settings") {
+      return { value: {} };
+    }
+    if (call.path === "/session/direct-fb-1/window/size") {
+      return { value: { width: 390, height: 844 } };
+    }
+    if (call.method === "GET" && call.path === "/screenshot") {
+      shotCount += 1;
+      return {
+        value: Buffer.from(shotCount === 1 ? JPEG_FRAME_1 : JPEG_FRAME_2).toString("base64"),
+      };
+    }
+    return { value: null };
+  });
+
+  try {
+    const events: MirrorEvent[] = [];
+    const unsub = iosMirror.subscribe(serial, (ev) => events.push(ev));
+    await waitFor(() => events.filter((e) => e.kind === "frame").length >= 2);
+
+    const frames = events.filter((e) => e.kind === "frame");
+    expect(frames[0]?.payload).toEqual(JPEG_FRAME_1);
+    expect(frames[1]?.payload).toEqual(JPEG_FRAME_2);
+
+    unsub();
+    expect(iosMirror.activeCount()).toBe(0);
+    await Bun.sleep(30);
+    expect(mockMux.wdaCalls.some((c) => c.method === "DELETE")).toBe(false);
+  } finally {
+    iosMirror.stopAll();
+    await mockMux.stop();
+  }
 });

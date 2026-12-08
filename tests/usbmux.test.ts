@@ -8,6 +8,7 @@ import {
   connectTcp,
   connectUsbPort,
   encodeXmlPlist,
+  grabMjpegFrame,
   listUsbDevices,
   parseXmlPlist,
   WdaClient,
@@ -346,5 +347,93 @@ describe("usbmux plist + tunnel + WdaClient", () => {
     const second = await client.request<{ ok: boolean }>("GET", "/next");
     expect(second.value).toEqual({ ok: true });
     client.close();
+  });
+
+  test("grabMjpegFrame extracts first JPEG frame across split chunks and destroys socket", async () => {
+    const frame1 = Buffer.from([0xff, 0xd8, 0xff, 0xe0, 0x11, 0x22, 0x33, 0xff, 0xd9]);
+    const frame2 = Buffer.from([0xff, 0xd8, 0xff, 0xe0, 0x44, 0x55, 0xff, 0xd9]);
+    let requestText = "";
+
+    const server = createServer((conn) => {
+      conn.once("data", (chunk) => {
+        requestText = chunk.toString("latin1");
+        const full = Buffer.concat([
+          Buffer.from(
+            "HTTP/1.1 200 OK\r\nContent-Type: multipart/x-mixed-replace; boundary=BoundaryString\r\n\r\n",
+          ),
+          Buffer.from(
+            `--BoundaryString\r\nContent-Type: image/jpeg\r\nContent-Length: ${frame1.length}\r\n\r\n`,
+          ),
+          frame1,
+          Buffer.from("\r\n--BoundaryString\r\nContent-Type: image/jpeg\r\n\r\n"),
+          frame2,
+          Buffer.from("\r\n"),
+        ]);
+        // Split across header end, SOI, payload, and EOI boundaries.
+        const slices = [
+          full.subarray(0, 86),
+          full.subarray(86, 154),
+          full.subarray(154, 155),
+          full.subarray(155, 160),
+          full.subarray(160, 161),
+          full.subarray(161),
+        ];
+        slices.forEach((slice, idx) => {
+          setTimeout(() => {
+            if (!conn.destroyed) conn.write(slice);
+          }, idx * 5);
+        });
+      });
+    });
+    await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+    servers.push(server);
+    const addr = server.address();
+    if (!addr || typeof addr === "string") throw new Error("unexpected address");
+
+    const sock = await connectTcp("127.0.0.1", addr.port, 1000);
+    sockets.push(sock);
+
+    const frame = await grabMjpegFrame(sock, 1000);
+    expect(Buffer.from(frame)).toEqual(frame1);
+    expect(requestText).toBe("GET / HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");
+    expect(sock.destroyed).toBe(true);
+  });
+
+  test("grabMjpegFrame rejects non-2xx HTTP status, premature close, and timeout", async () => {
+    const startRawServer = async (onData: (conn: Socket) => void) => {
+      const server = createServer((conn) => {
+        conn.once("data", () => onData(conn));
+      });
+      await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+      servers.push(server);
+      const addr = server.address();
+      if (!addr || typeof addr === "string") throw new Error("unexpected address");
+      const sock = await connectTcp("127.0.0.1", addr.port, 1000);
+      sockets.push(sock);
+      return sock;
+    };
+
+    const sock503 = await startRawServer((conn) => {
+      conn.end("HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\n\r\n");
+    });
+    await expect(grabMjpegFrame(sock503, 500)).rejects.toThrow("mjpeg_http_status: 503");
+    expect(sock503.destroyed).toBe(true);
+
+    const sockClosed = await startRawServer((conn) => {
+      conn.end(
+        Buffer.concat([
+          Buffer.from("HTTP/1.1 200 OK\r\nContent-Type: multipart/x-mixed-replace\r\n\r\n"),
+          Buffer.from([0xff, 0xd8, 0xff, 0xe0]),
+        ]),
+      );
+    });
+    await expect(grabMjpegFrame(sockClosed, 500)).rejects.toThrow("mjpeg_socket_closed");
+    expect(sockClosed.destroyed).toBe(true);
+
+    const sockTimeout = await startRawServer((conn) => {
+      conn.write("HTTP/1.1 200 OK\r\nContent-Type: multipart/x-mixed-replace\r\n\r\n");
+    });
+    await expect(grabMjpegFrame(sockTimeout, 80)).rejects.toThrow("mjpeg_timeout");
+    expect(sockTimeout.destroyed).toBe(true);
   });
 });

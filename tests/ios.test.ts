@@ -6,6 +6,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import * as env from "../src/env";
 import {
+  allocateIosPorts,
   buildIosCapabilities,
   IPhone,
   parseWdaSourceTree,
@@ -42,6 +43,7 @@ const envKeys = [
   "AGENT_PHONE_USBMUX_SOCKET",
   "AGENT_PHONE_WDA_SOCKET",
   "AGENT_PHONE_IOS_DIRECT",
+  "AGENT_PHONE_IOS_MJPEG",
   "XDG_CACHE_HOME",
   "AGENT_PHONE_IOS_TEAM_ID",
   "AGENT_PHONE_IOS_SIGNING_ID",
@@ -477,12 +479,18 @@ function framePlist(xml: string, tag = 1): Buffer {
   return Buffer.concat([header, body]);
 }
 
+function ntohs(port: number): number {
+  return ((port & 0xff) << 8) | ((port >> 8) & 0xff);
+}
+
 async function startMockUsbmuxWda(
   socketPath: string,
   udid: string,
   handler?: (call: Call) => { status?: number; sessionId?: string | null; value: unknown },
-): Promise<{ wdaCalls: Call[]; stop: () => Promise<void> }> {
+  options?: { mjpegRoutes?: Record<number, number> },
+): Promise<{ wdaCalls: Call[]; connectPorts: number[]; stop: () => Promise<void> }> {
   const wdaCalls: Call[] = [];
+  const connectPorts: number[] = [];
   let httpServer: HttpServer | undefined;
   let wdaPort: number | undefined;
 
@@ -546,11 +554,14 @@ async function startMockUsbmuxWda(
           return;
         }
         if (req.MessageType === "Connect") {
-          if (!wdaPort) {
+          const devicePort = typeof req.PortNumber === "number" ? ntohs(req.PortNumber) : 0;
+          connectPorts.push(devicePort);
+          const targetPort = devicePort === 8100 ? wdaPort : options?.mjpegRoutes?.[devicePort];
+          if (!targetPort) {
             client.write(framePlist(encodeXmlPlist({ MessageType: "Result", Number: 3 }), tag));
             return;
           }
-          const upstream = createConnection({ host: "127.0.0.1", port: wdaPort }, () => {
+          const upstream = createConnection({ host: "127.0.0.1", port: targetPort }, () => {
             tunneled = true;
             client.off("data", onData);
             client.write(framePlist(encodeXmlPlist({ MessageType: "Result", Number: 0 }), tag));
@@ -573,6 +584,7 @@ async function startMockUsbmuxWda(
 
   return {
     wdaCalls,
+    connectPorts,
     stop: async () => {
       await new Promise<void>((resolve) => muxServer.close(() => resolve()));
       if (httpServer) {
@@ -1428,7 +1440,7 @@ test("direct WDA falls back cleanly to /elements when /source returns 404", asyn
   }
 });
 
-function makeJpegWithDimensions(width: number, height: number): Buffer {
+function makeJpegWithDimensions(width: number, height: number): Buffer<ArrayBuffer> {
   // Minimal valid JPEG with APP0 + SOF0 carrying width/height and SOI/EOI markers.
   return Buffer.from([
     0xff,
@@ -1567,5 +1579,138 @@ test("direct WDA screenshot caches window points per session and pixel dimension
     expect(windowSizeCalls()).toHaveLength(3);
   } finally {
     await mockWda.stop();
+  }
+});
+
+test("direct WDA screenshot grabs native JPEG over usbmuxd MJPEG without hitting GET /screenshot, and falls back cleanly", async () => {
+  const udid = "00008110-0012345678900024";
+  const { mjpegServerPort } = await allocateIosPorts(udid);
+  const mjpegFrame = makeJpegWithDimensions(828, 1792);
+  const fallbackFrame = makeJpegWithDimensions(640, 1136);
+
+  const mjpegTcp = createServer((conn) => {
+    conn.once("data", () => {
+      conn.write(
+        Buffer.concat([
+          Buffer.from(
+            "HTTP/1.1 200 OK\r\nContent-Type: multipart/x-mixed-replace; boundary=BoundaryString\r\n\r\n",
+          ),
+          Buffer.from(
+            `--BoundaryString\r\nContent-Type: image/jpeg\r\nContent-Length: ${mjpegFrame.length}\r\n\r\n`,
+          ),
+          mjpegFrame,
+          Buffer.from("\r\n"),
+        ]),
+      );
+    });
+  });
+  await new Promise<void>((resolve) => mjpegTcp.listen(0, "127.0.0.1", resolve));
+  const mjpegAddr = mjpegTcp.address();
+  if (!mjpegAddr || typeof mjpegAddr === "string") throw new Error("unexpected address");
+
+  const sockMjpeg = join(cache, "usbmuxd-mjpeg");
+  const mockWithMjpeg = await startMockUsbmuxWda(
+    sockMjpeg,
+    udid,
+    ({ method, path }) => {
+      if (method === "GET" && path === "/status") {
+        return { sessionId: "wda-mjpeg-1", value: { ready: true } };
+      }
+      if (method === "GET" && path === "/session/wda-mjpeg-1/window/size") {
+        return { value: { width: 414, height: 896 } };
+      }
+      if (method === "GET" && path === "/screenshot") {
+        return { value: fallbackFrame.toString("base64") };
+      }
+      throw new Error(`Unexpected WDA call: ${method} ${path}`);
+    },
+    { mjpegRoutes: { [mjpegServerPort]: mjpegAddr.port } },
+  );
+
+  try {
+    process.env.AGENT_PHONE_USBMUX_SOCKET = sockMjpeg;
+    const p1 = new IPhone(udid, true);
+    const shot1 = join(cache, "mjpeg1.jpg");
+    try {
+      expect(await p1.drive("screenshot", [shot1], undefined, beforeInput)).toEqual({
+        path: shot1,
+        bytes: mjpegFrame.length,
+        points: { width: 414, height: 896 },
+      });
+      expect(await readFile(shot1)).toEqual(mjpegFrame);
+    } finally {
+      await p1.close();
+    }
+    expect(mockWithMjpeg.wdaCalls.some((c) => c.path === "/screenshot")).toBe(false);
+    expect(mockWithMjpeg.connectPorts).toContain(mjpegServerPort);
+
+    // Second screenshot hits both MJPEG and screen cache (zero /screenshot and zero extra /window/size).
+    const p2 = new IPhone(udid, true);
+    const shot2 = join(cache, "mjpeg2.jpg");
+    try {
+      expect(await p2.drive("screenshot", [shot2], undefined, beforeInput)).toEqual({
+        path: shot2,
+        bytes: mjpegFrame.length,
+        points: { width: 414, height: 896 },
+      });
+    } finally {
+      await p2.close();
+    }
+    expect(mockWithMjpeg.wdaCalls.filter((c) => c.path.endsWith("/window/size"))).toHaveLength(1);
+    expect(mockWithMjpeg.wdaCalls.some((c) => c.path === "/screenshot")).toBe(false);
+
+    // AGENT_PHONE_IOS_MJPEG=0 bypasses MJPEG and uses GET /screenshot directly.
+    process.env.AGENT_PHONE_IOS_MJPEG = "0";
+    const p3 = new IPhone(udid, true);
+    const shot3 = join(cache, "mjpeg-disabled.jpg");
+    try {
+      expect(await p3.drive("screenshot", [shot3], undefined, beforeInput)).toEqual({
+        path: shot3,
+        bytes: fallbackFrame.length,
+        points: { width: 414, height: 896 },
+      });
+      expect(await readFile(shot3)).toEqual(fallbackFrame);
+    } finally {
+      await p3.close();
+    }
+    expect(mockWithMjpeg.wdaCalls.filter((c) => c.path === "/screenshot")).toHaveLength(1);
+    delete process.env.AGENT_PHONE_IOS_MJPEG;
+
+    // When MJPEG port is refused on usbmuxd, screenshot falls back seamlessly to GET /screenshot.
+    const sockNoMjpeg = join(cache, "usbmuxd-no-mjpeg");
+    const mockNoMjpeg = await startMockUsbmuxWda(sockNoMjpeg, udid, ({ method, path }) => {
+      if (method === "GET" && path === "/status") {
+        return { sessionId: "wda-mjpeg-fb", value: { ready: true } };
+      }
+      if (method === "GET" && path === "/session/wda-mjpeg-fb/window/size") {
+        return { value: { width: 414, height: 896 } };
+      }
+      if (method === "GET" && path === "/screenshot") {
+        return { value: fallbackFrame.toString("base64") };
+      }
+      throw new Error(`Unexpected WDA call: ${method} ${path}`);
+    });
+    try {
+      process.env.AGENT_PHONE_USBMUX_SOCKET = sockNoMjpeg;
+      const p4 = new IPhone(udid, true);
+      const shot4 = join(cache, "mjpeg-fallback.jpg");
+      try {
+        expect(await p4.drive("screenshot", [shot4], undefined, beforeInput)).toEqual({
+          path: shot4,
+          bytes: fallbackFrame.length,
+          points: { width: 414, height: 896 },
+        });
+        expect(await readFile(shot4)).toEqual(fallbackFrame);
+      } finally {
+        await p4.close();
+      }
+      expect(mockNoMjpeg.connectPorts).toEqual([8100, mjpegServerPort, 9100]);
+      expect(mockNoMjpeg.wdaCalls.filter((c) => c.path === "/screenshot")).toHaveLength(1);
+    } finally {
+      await mockNoMjpeg.stop();
+    }
+  } finally {
+    await mockWithMjpeg.stop();
+    await new Promise<void>((resolve) => mjpegTcp.close(() => resolve()));
   }
 });

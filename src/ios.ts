@@ -18,7 +18,7 @@ import { SaxesParser } from "saxes";
 import { appleDeveloperDirectory } from "./apple-devices";
 import * as env from "./env";
 import type { ActionFlags, Phone, Selector } from "./types";
-import { connectTcp, connectUsbPort, WdaClient, WdaHttpError } from "./usbmux";
+import { connectTcp, connectUsbPort, grabMjpegFrame, WdaClient, WdaHttpError } from "./usbmux";
 
 const exec = promisify(execFile);
 
@@ -586,7 +586,15 @@ type AppiumSession = {
 
 type IosSession = DirectSession | AppiumSession;
 
-function shouldTryDirectWda(): boolean {
+export function usbmuxSocketPath(): string {
+  return (
+    process.env.AGENT_PHONE_USBMUX_SOCKET?.trim() ||
+    process.env.AGENT_PHONE_WDA_SOCKET?.trim() ||
+    "/var/run/usbmuxd"
+  );
+}
+
+export function shouldTryDirectWda(): boolean {
   if (process.env.AGENT_PHONE_IOS_DIRECT === "0") return false;
   if (process.env.AGENT_PHONE_IOS_DIRECT === "1") return true;
   if (process.env.AGENT_PHONE_USBMUX_SOCKET?.trim() || process.env.AGENT_PHONE_WDA_SOCKET?.trim()) {
@@ -602,6 +610,27 @@ function shouldTryDirectWda(): boolean {
   return true;
 }
 
+export async function openMjpegSocket(
+  udid: string,
+  physical: boolean,
+  mjpegServerPort: number,
+  timeoutMs = 800,
+): Promise<Socket> {
+  const ports = mjpegServerPort === 9100 ? [9100] : [mjpegServerPort, 9100];
+  const socketPath = physical ? usbmuxSocketPath() : "";
+  let lastError: unknown;
+  for (const port of ports) {
+    try {
+      return physical
+        ? await connectUsbPort(udid, port, socketPath, timeoutMs)
+        : await connectTcp("127.0.0.1", port, timeoutMs);
+    } catch (error) {
+      lastError = error;
+    }
+  }
+  throw lastError instanceof Error ? lastError : new Error("mjpeg_connect_failed");
+}
+
 export class IPhone implements Phone {
   private session?: Promise<IosSession>;
   private appiumSession?: Promise<AppiumSession>;
@@ -614,11 +643,7 @@ export class IPhone implements Phone {
   private async startDirect(): Promise<DirectSession> {
     let socket: Socket;
     if (this.physical) {
-      const socketPath =
-        process.env.AGENT_PHONE_USBMUX_SOCKET?.trim() ||
-        process.env.AGENT_PHONE_WDA_SOCKET?.trim() ||
-        "/var/run/usbmuxd";
-      socket = await connectUsbPort(this.udid, 8100, socketPath, 1000);
+      socket = await connectUsbPort(this.udid, 8100, usbmuxSocketPath(), 1000);
     } else {
       const { wdaLocalPort } = await allocateIosPorts(this.udid);
       socket = await connectTcp("127.0.0.1", wdaLocalPort, 500);
@@ -847,6 +872,27 @@ export class IPhone implements Phone {
     });
   }
 
+  private async grabDirectScreenshotMjpeg(): Promise<Uint8Array | undefined> {
+    if (process.env.AGENT_PHONE_IOS_MJPEG === "0") return undefined;
+    try {
+      const { mjpegServerPort } = await allocateIosPorts(this.udid);
+      const socket = await openMjpegSocket(this.udid, this.physical, mjpegServerPort, 400);
+      const bytes = await grabMjpegFrame(socket, 800);
+      if (
+        bytes.length >= 4 &&
+        bytes[0] === 0xff &&
+        bytes[1] === 0xd8 &&
+        bytes.at(-2) === 0xff &&
+        bytes.at(-1) === 0xd9
+      ) {
+        return bytes;
+      }
+    } catch {
+      // Fall back transparently to WDA GET /screenshot.
+    }
+    return undefined;
+  }
+
   private async sendPointerActions(x: number, y: number, x2?: number, y2?: number): Promise<void> {
     const actions = [
       { type: "pointerMove", duration: 0, x, y },
@@ -898,8 +944,11 @@ export class IPhone implements Phone {
       if (!file) throw new Error("invalid_remote_path");
       const session = await this.ensureSession();
       if (session.kind === "direct") {
-        const encoded = (await session.client.request<string>("GET", "/screenshot")).value;
-        const rawBytes = Buffer.from(encoded, "base64");
+        let rawBytes: Uint8Array | undefined = await this.grabDirectScreenshotMjpeg();
+        if (!rawBytes) {
+          const encoded = (await session.client.request<string>("GET", "/screenshot")).value;
+          rawBytes = Buffer.from(encoded, "base64");
+        }
         const dims = readImageDimensions(rawBytes);
         const cached = dims
           ? await readScreenCache(this.udid, session.sessionId, dims.width, dims.height)

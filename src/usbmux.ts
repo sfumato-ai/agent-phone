@@ -376,6 +376,102 @@ export async function connectUsbPort(
 
 const CRLF = Buffer.from("\r\n");
 const HEADER_END = Buffer.from("\r\n\r\n");
+const JPEG_SOI = Buffer.from([0xff, 0xd8]);
+const JPEG_EOI = Buffer.from([0xff, 0xd9]);
+const MAX_MJPEG_FRAME_BYTES = 16 * 1024 * 1024;
+
+export function grabMjpegFrame(socket: Socket, timeoutMs = 1500): Promise<Uint8Array> {
+  socket.setNoDelay(true);
+
+  return new Promise((resolve, reject) => {
+    let settled = false;
+    let headersParsed = false;
+    let hasSoi = false;
+    let scanOffset = 2;
+    let buf: Buffer = Buffer.alloc(0);
+
+    const cleanup = () => {
+      clearTimeout(timer);
+      socket.off("data", onData);
+      socket.off("error", onError);
+      socket.off("end", onEnd);
+      socket.off("close", onClose);
+      socket.destroy();
+    };
+
+    const fail = (err: Error) => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      reject(err);
+    };
+
+    const succeed = (frame: Uint8Array) => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      resolve(frame);
+    };
+
+    const onData = (chunk: Buffer) => {
+      if (settled || chunk.length === 0) return;
+      buf = buf.length ? Buffer.concat([buf, chunk]) : chunk;
+      if (buf.length > MAX_MJPEG_FRAME_BYTES) {
+        fail(new Error("mjpeg_buffer_overflow"));
+        return;
+      }
+
+      if (!headersParsed) {
+        const headerEnd = buf.indexOf(HEADER_END);
+        if (headerEnd === -1) return;
+        const rawHeaders = buf.subarray(0, headerEnd).toString("latin1");
+        const statusLine = rawHeaders.split("\r\n")[0] ?? "";
+        const statusMatch = /^HTTP\/\d+\.\d+\s+(\d{3})/.exec(statusLine);
+        if (!statusMatch?.[1]) {
+          fail(new Error(`mjpeg_invalid_http_status: ${statusLine}`));
+          return;
+        }
+        const status = Number.parseInt(statusMatch[1], 10);
+        if (status < 200 || status >= 300) {
+          fail(new Error(`mjpeg_http_status: ${status}`));
+          return;
+        }
+        headersParsed = true;
+        buf = buf.subarray(headerEnd + HEADER_END.length);
+      }
+
+      if (!hasSoi) {
+        const soi = buf.indexOf(JPEG_SOI);
+        if (soi === -1) {
+          buf =
+            buf.length > 0 && buf[buf.length - 1] === 0xff ? Buffer.from([0xff]) : Buffer.alloc(0);
+          return;
+        }
+        buf = buf.subarray(soi);
+        hasSoi = true;
+        scanOffset = 2;
+      }
+
+      const eoi = buf.indexOf(JPEG_EOI, scanOffset);
+      if (eoi !== -1) {
+        succeed(new Uint8Array(buf.subarray(0, eoi + 2)));
+        return;
+      }
+      scanOffset = Math.max(2, buf.length - 1);
+    };
+
+    const onError = (err: Error) => fail(err);
+    const onEnd = () => fail(new Error("mjpeg_socket_closed"));
+    const onClose = () => fail(new Error("mjpeg_socket_closed"));
+    const timer = setTimeout(() => fail(new Error("mjpeg_timeout")), timeoutMs);
+
+    socket.on("data", onData);
+    socket.on("error", onError);
+    socket.on("end", onEnd);
+    socket.on("close", onClose);
+    socket.write("GET / HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");
+  });
+}
 
 export class WdaClient {
   private buffer: Buffer = Buffer.alloc(0);
