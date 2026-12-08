@@ -1,15 +1,18 @@
-import { afterEach, beforeEach, expect, test } from "bun:test";
+import { afterEach, beforeEach, expect, spyOn, test } from "bun:test";
 import { mkdtemp, rm } from "node:fs/promises";
 import { createServer as createHttpServer, type Server as HttpServer } from "node:http";
 import { createConnection, createServer, type Server, type Socket } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import * as ios from "../src/ios";
+import * as iosCapture from "../src/ios-capture";
 import * as iosMirror from "../src/ios-mirror";
-import type { MirrorEvent } from "../src/types";
+import type { MirrorEvent, MirrorPacket } from "../src/types";
 import * as usbmux from "../src/usbmux";
+import * as wdaRunner from "../src/wda-runner";
 
 const ELEMENT_ID_KEY = "element-6066-11e4-a52e-4f735466cecf";
+const PACKET_FLAG_CONFIG = 1n << 63n;
 const PACKET_FLAG_KEY_FRAME = 1n << 62n;
 const JPEG_FRAME_1 = new Uint8Array([0xff, 0xd8, 0xff, 0xe0, 0x00, 0x01, 0x11, 0xff, 0xd9]);
 const JPEG_FRAME_2 = new Uint8Array([0xff, 0xd8, 0xff, 0xe0, 0x00, 0x02, 0x22, 0x33, 0xff, 0xd9]);
@@ -24,6 +27,8 @@ const savedEnv = {
   usbmuxSocket: process.env.AGENT_PHONE_USBMUX_SOCKET,
   wdaSocket: process.env.AGENT_PHONE_WDA_SOCKET,
   iosDirect: process.env.AGENT_PHONE_IOS_DIRECT,
+  iosCapture: process.env.AGENT_PHONE_IOS_CAPTURE,
+  iosAutostart: process.env.AGENT_PHONE_IOS_AUTOSTART,
 };
 
 type Call = { method: string; path: string; body: Record<string, unknown> };
@@ -85,6 +90,7 @@ function mjpegPart(jpeg: Uint8Array): Uint8Array {
 beforeEach(async () => {
   cacheDir = await mkdtemp(join(tmpdir(), "agent-phone-ios-mirror-"));
   process.env.XDG_CACHE_HOME = cacheDir;
+  process.env.AGENT_PHONE_IOS_CAPTURE = "0";
   calls = [];
   appiumServer = undefined;
   mjpegServer = undefined;
@@ -104,6 +110,10 @@ afterEach(async () => {
   else process.env.AGENT_PHONE_WDA_SOCKET = savedEnv.wdaSocket;
   if (savedEnv.iosDirect === undefined) delete process.env.AGENT_PHONE_IOS_DIRECT;
   else process.env.AGENT_PHONE_IOS_DIRECT = savedEnv.iosDirect;
+  if (savedEnv.iosCapture === undefined) delete process.env.AGENT_PHONE_IOS_CAPTURE;
+  else process.env.AGENT_PHONE_IOS_CAPTURE = savedEnv.iosCapture;
+  if (savedEnv.iosAutostart === undefined) delete process.env.AGENT_PHONE_IOS_AUTOSTART;
+  else process.env.AGENT_PHONE_IOS_AUTOSTART = savedEnv.iosAutostart;
   await rm(cacheDir, { recursive: true, force: true });
 });
 
@@ -278,29 +288,37 @@ test("streams MJPEG frames, shares one hub, replays latest frame, translates all
     ),
   );
 
-  // Verify pointer actions: only tap uses fast /actions.
+  // Verify pointer actions: tap, drag (250 ms), and scroll (180 ms) all use fast /actions.
   const actionBodies = calls
-    .filter((c) => c.path.endsWith("/actions"))
-    .map((c) => (c.body.actions as { actions: Record<string, unknown>[] }[])[0]?.actions);
+    .filter((call) => call.path.endsWith("/actions"))
+    .map((call) => (call.body.actions as { actions: Record<string, unknown>[] }[])[0]?.actions);
   expect(actionBodies).toEqual([
     [
       { type: "pointerMove", duration: 0, x: 195, y: 422 },
       { type: "pointerDown", button: 0 },
       { type: "pointerUp", button: 0 },
     ],
+    [
+      { type: "pointerMove", duration: 0, x: 100, y: 600, origin: "viewport" },
+      { type: "pointerDown", button: 0 },
+      { type: "pause", duration: 30 },
+      { type: "pointerMove", duration: 250, x: 100, y: 200, origin: "viewport" },
+      { type: "pointerUp", button: 0 },
+    ],
+    [
+      { type: "pointerMove", duration: 0, x: 195, y: 542, origin: "viewport" },
+      { type: "pointerDown", button: 0 },
+      { type: "pause", duration: 30 },
+      { type: "pointerMove", duration: 180, x: 195, y: 302, origin: "viewport" },
+      { type: "pointerUp", button: 0 },
+    ],
   ]);
 
-  // Verify execute/sync calls: drag, scroll, hardware buttons, BACK edge-drag, and setPasteboard (no RECENTS).
-  const execBodies = calls.filter((c) => c.path.endsWith("/execute/sync")).map((c) => c.body);
+  // Verify execute/sync calls: hardware buttons, BACK edge-drag, RECENTS app switcher, and setPasteboard.
+  const execBodies = calls
+    .filter((call) => call.path.endsWith("/execute/sync"))
+    .map((call) => call.body);
   expect(execBodies).toEqual([
-    {
-      script: "mobile: dragFromToForDuration",
-      args: [{ fromX: 100, fromY: 600, toX: 100, toY: 200, duration: 0.05 }],
-    },
-    {
-      script: "mobile: dragFromToForDuration",
-      args: [{ fromX: 195, fromY: 542, toX: 195, toY: 302, duration: 0.05 }],
-    },
     { script: "mobile: pressButton", args: [{ name: "home" }] },
     { script: "mobile: pressButton", args: [{ name: "volumeUp" }] },
     { script: "mobile: pressButton", args: [{ name: "volumeDown" }] },
@@ -309,6 +327,10 @@ test("streams MJPEG frames, shares one hub, replays latest frame, translates all
     {
       script: "mobile: dragFromToForDuration",
       args: [{ fromX: 0, fromY: 422, toX: 293, toY: 422, duration: 0.05 }],
+    },
+    {
+      script: "mobile: dragFromToForDuration",
+      args: [{ fromX: 195, fromY: 843, toX: 195, toY: 574, duration: 0.05, holdDuration: 0.5 }],
     },
     {
       script: "mobile: setPasteboard",
@@ -391,9 +413,17 @@ async function startMockUsbmuxMirror(
     | { status?: number; sessionId?: string | null; value: unknown }
     | Promise<{ status?: number; sessionId?: string | null; value: unknown }>,
   mjpegRoutes?: Record<number, number>,
-): Promise<{ wdaCalls: Call[]; connectPorts: number[]; stop: () => Promise<void> }> {
+): Promise<{
+  wdaCalls: Call[];
+  connectPorts: number[];
+  closeWdaSockets: () => void;
+  setWdaReachable: (reachable: boolean) => void;
+  stop: () => Promise<void>;
+}> {
   const wdaCalls: Call[] = [];
   const connectPorts: number[] = [];
+  const wdaSockets = new Set<Socket>();
+  let wdaReachable = true;
 
   const httpServer: HttpServer = createHttpServer((req, res) => {
     const chunks: Buffer[] = [];
@@ -418,6 +448,10 @@ async function startMockUsbmuxMirror(
       });
       res.end(payload);
     });
+  });
+  httpServer.on("connection", (socket) => {
+    wdaSockets.add(socket);
+    socket.on("close", () => wdaSockets.delete(socket));
   });
   await new Promise<void>((resolve) => httpServer.listen(0, "127.0.0.1", resolve));
   const addr = httpServer.address();
@@ -455,7 +489,8 @@ async function startMockUsbmuxMirror(
         if (req.MessageType === "Connect") {
           const devicePort = typeof req.PortNumber === "number" ? ntohs(req.PortNumber) : 0;
           connectPorts.push(devicePort);
-          const targetPort = devicePort === 8100 ? wdaPort : mjpegRoutes?.[devicePort];
+          const targetPort =
+            devicePort === 8100 ? (wdaReachable ? wdaPort : undefined) : mjpegRoutes?.[devicePort];
           if (!targetPort) {
             client.write(
               framePlist(usbmux.encodeXmlPlist({ MessageType: "Result", Number: 3 }), tag),
@@ -478,6 +513,7 @@ async function startMockUsbmuxMirror(
             );
             client.end();
           });
+          upstream.on("close", () => client.destroy());
           client.on("close", () => upstream.destroy());
         }
       };
@@ -490,6 +526,14 @@ async function startMockUsbmuxMirror(
   return {
     wdaCalls,
     connectPorts,
+    closeWdaSockets: () => {
+      for (const socket of [...wdaSockets]) {
+        socket.destroy();
+      }
+    },
+    setWdaReachable: (reachable: boolean) => {
+      wdaReachable = reachable;
+    },
     stop: async () => {
       await new Promise<void>((resolve) => muxServer.close(() => resolve()));
       await new Promise<void>((resolve) => httpServer.close(() => resolve()));
@@ -648,36 +692,50 @@ test("direct usbmuxd mirror streams MJPEG and delivers all inputs over WdaClient
 
     // Verify settings applied on startup.
     const settingsCall = mockMux.wdaCalls.find(
-      (c) => c.path === "/session/direct-mirror-1/appium/settings",
+      (call) => call.path === "/session/direct-mirror-1/appium/settings",
     );
     expect(settingsCall?.body).toEqual({
       settings: {
         waitForIdleTimeout: 0,
         animationCoolOffTimeout: 0,
-        mjpegServerFramerate: 30,
-        mjpegServerScreenshotQuality: 50,
+        mjpegServerFramerate: 60,
+        mjpegServerScreenshotQuality: 80,
+        mjpegScalingFactor: 100,
       },
     });
 
-    // Verify tap uses fast /actions while drag, scroll, and BACK use /wda/dragfromtoforduration.
+    // Verify tap, regular drag, and scroll use fast /actions while BACK fallback and RECENTS use /wda/dragfromtoforduration.
     const actionBodies = mockMux.wdaCalls
-      .filter((c) => c.path === "/session/direct-mirror-1/actions")
-      .map((c) => (c.body.actions as { actions: Record<string, unknown>[] }[])[0]?.actions);
+      .filter((call) => call.path === "/session/direct-mirror-1/actions")
+      .map((call) => (call.body.actions as { actions: Record<string, unknown>[] }[])[0]?.actions);
     expect(actionBodies).toEqual([
       [
         { type: "pointerMove", duration: 0, x: 207, y: 448 },
         { type: "pointerDown", button: 0 },
         { type: "pointerUp", button: 0 },
       ],
+      [
+        { type: "pointerMove", duration: 0, x: 100, y: 600, origin: "viewport" },
+        { type: "pointerDown", button: 0 },
+        { type: "pause", duration: 30 },
+        { type: "pointerMove", duration: 250, x: 100, y: 200, origin: "viewport" },
+        { type: "pointerUp", button: 0 },
+      ],
+      [
+        { type: "pointerMove", duration: 0, x: 207, y: 568, origin: "viewport" },
+        { type: "pointerDown", button: 0 },
+        { type: "pause", duration: 30 },
+        { type: "pointerMove", duration: 180, x: 207, y: 328, origin: "viewport" },
+        { type: "pointerUp", button: 0 },
+      ],
     ]);
 
     const dragBodies = mockMux.wdaCalls
-      .filter((c) => c.path === "/session/direct-mirror-1/wda/dragfromtoforduration")
-      .map((c) => c.body);
+      .filter((call) => call.path === "/session/direct-mirror-1/wda/dragfromtoforduration")
+      .map((call) => call.body);
     expect(dragBodies).toEqual([
-      { fromX: 100, fromY: 600, toX: 100, toY: 200, duration: 0.05 },
-      { fromX: 207, fromY: 568, toX: 207, toY: 328, duration: 0.05 },
       { fromX: 0, fromY: 448, toX: 311, toY: 448, duration: 0.05 },
+      { fromX: 207, fromY: 895, toX: 207, toY: 609, duration: 0.05, holdDuration: 0.5 },
     ]);
 
     // Verify hardware key endpoints directly on WDA (HOME uses /wda/homescreen).
@@ -823,7 +881,7 @@ test("direct WDA bottom-edge upward swipe triggers POST /wda/homescreen and BACK
       height: 896,
     });
 
-    // Horizontal swipe near the bottom edge should remain a regular pointer drag, not home.
+    // Horizontal swipe near the bottom edge should remain a regular W3C swipe action, not home.
     iosMirror.sendInput(serial, {
       kind: "touch",
       action: "down",
@@ -841,29 +899,63 @@ test("direct WDA bottom-edge upward swipe triggers POST /wda/homescreen and BACK
       height: 896,
     });
 
-    // BACK key (keycode 4) triggers standard iOS left-edge swipe-back.
+    // Left-edge horizontal swipe triggers /wda/dragfromtoforduration swipe-back from x=0.
+    iosMirror.sendInput(serial, {
+      kind: "touch",
+      action: "down",
+      x: 12,
+      y: 500,
+      width: 414,
+      height: 896,
+    });
+    iosMirror.sendInput(serial, {
+      kind: "touch",
+      action: "up",
+      x: 180,
+      y: 510,
+      width: 414,
+      height: 896,
+    });
+
+    // BACK key (keycode 4) falls back to standard iOS left-edge swipe-back when /source has no back button.
     iosMirror.sendInput(serial, { kind: "key", action: "down", keycode: 4, meta: 0 });
     iosMirror.sendInput(serial, { kind: "key", action: "up", keycode: 4, meta: 0 });
 
     await waitFor(
       () =>
-        mockMux.wdaCalls.filter((c) => c.path === "/session/direct-nav-1/wda/dragfromtoforduration")
-          .length >= 2 &&
-        mockMux.wdaCalls.some((c) => c.method === "POST" && c.path === "/wda/homescreen"),
+        mockMux.wdaCalls.filter(
+          (call) => call.path === "/session/direct-nav-1/wda/dragfromtoforduration",
+        ).length >= 2 &&
+        mockMux.wdaCalls.some(
+          (call) => call.method === "POST" && call.path === "/wda/homescreen",
+        ) &&
+        mockMux.wdaCalls.some((call) => call.path === "/session/direct-nav-1/actions"),
     );
 
     const homeCalls = mockMux.wdaCalls.filter(
-      (c) => c.method === "POST" && c.path === "/wda/homescreen",
+      (call) => call.method === "POST" && call.path === "/wda/homescreen",
     );
     expect(homeCalls).toHaveLength(1);
     expect(homeCalls[0]?.body).toEqual({});
 
-    expect(mockMux.wdaCalls.filter((c) => c.path === "/session/direct-nav-1/actions")).toEqual([]);
+    const actionBodies = mockMux.wdaCalls
+      .filter((call) => call.path === "/session/direct-nav-1/actions")
+      .map((call) => (call.body.actions as { actions: Record<string, unknown>[] }[])[0]?.actions);
+    expect(actionBodies).toEqual([
+      [
+        { type: "pointerMove", duration: 0, x: 100, y: 882, origin: "viewport" },
+        { type: "pointerDown", button: 0 },
+        { type: "pause", duration: 30 },
+        { type: "pointerMove", duration: 250, x: 320, y: 810, origin: "viewport" },
+        { type: "pointerUp", button: 0 },
+      ],
+    ]);
+
     const dragBodies = mockMux.wdaCalls
-      .filter((c) => c.path === "/session/direct-nav-1/wda/dragfromtoforduration")
-      .map((c) => c.body);
+      .filter((call) => call.path === "/session/direct-nav-1/wda/dragfromtoforduration")
+      .map((call) => call.body);
     expect(dragBodies).toEqual([
-      { fromX: 100, fromY: 882, toX: 320, toY: 810, duration: 0.05 },
+      { fromX: 0, fromY: 500, toX: Math.round(414 * 0.72), toY: 500, duration: 0.05 },
       { fromX: 0, fromY: 448, toX: 311, toY: 448, duration: 0.05 },
     ]);
 
@@ -905,7 +997,7 @@ test("coalesces rapid scroll inputs into a single clamped drag while a drag is i
     if (call.method === "GET" && call.path === "/screenshot") {
       return { value: Buffer.from(JPEG_FRAME_1).toString("base64") };
     }
-    if (call.path === "/session/direct-scroll-1/wda/dragfromtoforduration") {
+    if (call.path === "/session/direct-scroll-1/actions") {
       dragCallCount += 1;
       if (dragCallCount === 1) {
         releaseFirstDrag?.();
@@ -918,10 +1010,10 @@ test("coalesces rapid scroll inputs into a single clamped drag while a drag is i
 
   try {
     const events: MirrorEvent[] = [];
-    const unsub = iosMirror.subscribe(serial, (ev) => events.push(ev));
-    await waitFor(() => events.some((e) => e.kind === "meta"));
+    const unsub = iosMirror.subscribe(serial, (event) => events.push(event));
+    await waitFor(() => events.some((event) => event.kind === "meta"));
 
-    // Burst 1: 3 synchronous scroll frames coalesce into one drag (vScroll = -1.5 -> dy = -180).
+    // Burst 1: 3 synchronous scroll frames coalesce into one swipe action (vScroll = -1.5 -> dy = -180).
     for (let i = 0; i < 3; i++) {
       iosMirror.sendInput(serial, {
         kind: "scroll",
@@ -934,10 +1026,10 @@ test("coalesces rapid scroll inputs into a single clamped drag while a drag is i
       });
     }
 
-    // Wait until Burst 1's drag is actively in flight on WDA.
+    // Wait until Burst 1's swipe action is actively in flight on WDA.
     await firstDragStarted;
 
-    // Burst 2: 15 rapid wheel frames arrive while Burst 1 is in flight -> merge into ONE clamped follow-up drag.
+    // Burst 2: 15 rapid wheel frames arrive while Burst 1 is in flight -> merge into ONE clamped follow-up action.
     for (let i = 0; i < 15; i++) {
       iosMirror.sendInput(serial, {
         kind: "scroll",
@@ -953,31 +1045,614 @@ test("coalesces rapid scroll inputs into a single clamped drag while a drag is i
     unblockFirstDrag?.();
     await waitFor(
       () =>
-        mockMux.wdaCalls.filter(
-          (c) => c.path === "/session/direct-scroll-1/wda/dragfromtoforduration",
-        ).length >= 2,
+        mockMux.wdaCalls.filter((call) => call.path === "/session/direct-scroll-1/actions")
+          .length >= 2,
     );
     await Bun.sleep(30);
 
-    const dragBodies = mockMux.wdaCalls
-      .filter((c) => c.path === "/session/direct-scroll-1/wda/dragfromtoforduration")
-      .map((c) => c.body);
-    // 18 total scroll inputs produced exactly 2 WDA drags (1 initial + 1 clamped follow-up).
+    const actionBodies = mockMux.wdaCalls
+      .filter((call) => call.path === "/session/direct-scroll-1/actions")
+      .map((call) => (call.body.actions as { actions: Record<string, unknown>[] }[])[0]?.actions);
+    // 18 total scroll inputs produced exactly 2 WDA W3C swipe actions (1 initial + 1 clamped follow-up).
     const maxDy = Math.round(896 * 0.65);
-    expect(dragBodies).toEqual([
-      { fromX: 207, fromY: 538, toX: 207, toY: 358, duration: 0.05 },
-      {
-        fromX: 207,
-        fromY: Math.round(448 + maxDy / 2),
-        toX: 207,
-        toY: Math.round(448 - maxDy / 2),
-        duration: 0.05,
-      },
+    expect(actionBodies).toEqual([
+      [
+        { type: "pointerMove", duration: 0, x: 207, y: 538, origin: "viewport" },
+        { type: "pointerDown", button: 0 },
+        { type: "pause", duration: 30 },
+        { type: "pointerMove", duration: 180, x: 207, y: 358, origin: "viewport" },
+        { type: "pointerUp", button: 0 },
+      ],
+      [
+        {
+          type: "pointerMove",
+          duration: 0,
+          x: 207,
+          y: Math.round(448 + maxDy / 2),
+          origin: "viewport",
+        },
+        { type: "pointerDown", button: 0 },
+        { type: "pause", duration: 30 },
+        {
+          type: "pointerMove",
+          duration: 180,
+          x: 207,
+          y: Math.round(448 - maxDy / 2),
+          origin: "viewport",
+        },
+        { type: "pointerUp", button: 0 },
+      ],
     ]);
 
     unsub();
   } finally {
     unblockFirstDrag?.();
+    iosMirror.stopAll();
+    await mockMux.stop();
+  }
+});
+
+test("findNavigationBackButton locates left-side enabled NavigationBar button and ignores invalid candidates", () => {
+  const xml = `<?xml version="1.0" encoding="UTF-8"?>
+<AppiumAUT>
+  <XCUIElementTypeApplication x="0" y="0" width="414" height="896">
+    <XCUIElementTypeButton name="Outside" enabled="true" x="10" y="50" width="80" height="44" />
+    <XCUIElementTypeNavigationBar x="0" y="44" width="414" height="44">
+      <XCUIElementTypeButton name="Disabled" enabled="false" x="0" y="44" width="80" height="44" />
+      <XCUIElementTypeButton name="ZeroWidth" enabled="true" x="0" y="44" width="0" height="44" />
+      <XCUIElementTypeButton name="RightEdit" enabled="true" x="340" y="44" width="60" height="44" />
+      <XCUIElementTypeButton name="Boundary" enabled="true" x="145" y="44" width="60" height="44" />
+      <XCUIElementTypeButton name="Settings" enabled="true" x="8" y="44" width="90" height="44" />
+      <XCUIElementTypeButton name="SecondLeft" enabled="true" x="100" y="44" width="40" height="44" />
+    </XCUIElementTypeNavigationBar>
+  </XCUIElementTypeApplication>
+</AppiumAUT>`;
+
+  expect(iosMirror.findNavigationBackButton(xml, 414)).toEqual({ x: 53, y: 66 });
+
+  const rightOnlyXml = `<AppiumAUT>
+    <XCUIElementTypeNavigationBar x="0" y="44" width="414" height="44">
+      <XCUIElementTypeButton name="Done" enabled="true" x="340" y="44" width="60" height="44" />
+    </XCUIElementTypeNavigationBar>
+  </AppiumAUT>`;
+  expect(iosMirror.findNavigationBackButton(rightOnlyXml, 414)).toBeUndefined();
+
+  const outsideOnlyXml = `<AppiumAUT>
+    <XCUIElementTypeButton name="Back" enabled="true" x="8" y="44" width="80" height="44" />
+  </AppiumAUT>`;
+  expect(iosMirror.findNavigationBackButton(outsideOnlyXml, 414)).toBeUndefined();
+
+  expect(iosMirror.findNavigationBackButton("", 414)).toBeUndefined();
+  expect(
+    iosMirror.findNavigationBackButton("<XCUIElementTypeNavigationBar><unclosed", 414),
+  ).toBeUndefined();
+});
+
+test("direct WDA BACK taps NavigationBar back button when present and falls back to left-edge drag when absent", async () => {
+  const udid = "00008110-001234567890009D";
+  const serial = `ios:${udid}`;
+  const sockPath = join(cacheDir, "usbmuxd-mirror-back");
+
+  delete process.env.AGENT_PHONE_APPIUM_URL;
+  process.env.AGENT_PHONE_USBMUX_SOCKET = sockPath;
+
+  let sourceXml: string | null = `<?xml version="1.0" encoding="UTF-8"?>
+<AppiumAUT>
+  <XCUIElementTypeNavigationBar x="0" y="44" width="414" height="44">
+    <XCUIElementTypeButton name="Settings" enabled="true" x="8" y="44" width="92" height="44" />
+  </XCUIElementTypeNavigationBar>
+</AppiumAUT>`;
+
+  const mockMux = await startMockUsbmuxMirror(sockPath, udid, (call) => {
+    if (call.method === "GET" && call.path === "/status") {
+      return { sessionId: "direct-back-1", value: { ready: true } };
+    }
+    if (call.path === "/session/direct-back-1/appium/settings") {
+      return { value: {} };
+    }
+    if (call.path === "/session/direct-back-1/window/size") {
+      return { value: { width: 414, height: 896 } };
+    }
+    if (call.method === "GET" && call.path === "/screenshot") {
+      return { value: Buffer.from(JPEG_FRAME_1).toString("base64") };
+    }
+    if (call.method === "GET" && call.path === "/source?format=xml&excluded_attributes=visible") {
+      return { value: sourceXml };
+    }
+    return { value: null };
+  });
+
+  try {
+    const events: MirrorEvent[] = [];
+    const unsub = iosMirror.subscribe(serial, (event) => events.push(event));
+    await waitFor(() => events.some((event) => event.kind === "meta"));
+
+    // First BACK finds NavigationBar button and taps its center via /actions.
+    iosMirror.sendInput(serial, { kind: "key", action: "down", keycode: 4, meta: 0 });
+    await waitFor(() =>
+      mockMux.wdaCalls.some((call) => call.path === "/session/direct-back-1/actions"),
+    );
+
+    // Second BACK with no NavigationBar button falls back to left-edge dragfromtoforduration.
+    sourceXml = `<AppiumAUT><XCUIElementTypeApplication x="0" y="0" width="414" height="896" /></AppiumAUT>`;
+    iosMirror.sendInput(serial, { kind: "key", action: "down", keycode: 4, meta: 0 });
+    await waitFor(() =>
+      mockMux.wdaCalls.some(
+        (call) => call.path === "/session/direct-back-1/wda/dragfromtoforduration",
+      ),
+    );
+
+    const actionBodies = mockMux.wdaCalls
+      .filter((call) => call.path === "/session/direct-back-1/actions")
+      .map((call) => (call.body.actions as { actions: Record<string, unknown>[] }[])[0]?.actions);
+    expect(actionBodies).toEqual([
+      [
+        { type: "pointerMove", duration: 0, x: 54, y: 66 },
+        { type: "pointerDown", button: 0 },
+        { type: "pointerUp", button: 0 },
+      ],
+    ]);
+
+    const dragBodies = mockMux.wdaCalls
+      .filter((call) => call.path === "/session/direct-back-1/wda/dragfromtoforduration")
+      .map((call) => call.body);
+    expect(dragBodies).toEqual([{ fromX: 0, fromY: 448, toX: 311, toY: 448, duration: 0.05 }]);
+
+    unsub();
+  } finally {
+    iosMirror.stopAll();
+    await mockMux.stop();
+  }
+});
+
+test("USB iPhone streams H.264 with late-join replay cache and falls back to JPEG MJPEG if capture drops", async () => {
+  if (process.platform !== "darwin") return;
+
+  const udid = "00008110-001234567890009E";
+  const serial = `ios:${udid}`;
+  const sockPath = join(cacheDir, "usbmuxd-mirror-h264");
+
+  delete process.env.AGENT_PHONE_APPIUM_URL;
+  process.env.AGENT_PHONE_USBMUX_SOCKET = sockPath;
+  process.env.AGENT_PHONE_IOS_CAPTURE = "1";
+
+  const makeH264Packet = (
+    payloadByte: number,
+    options: { config?: boolean; keyframe?: boolean } = {},
+  ): Extract<MirrorPacket, { kind: "frame" }> => {
+    const header = new Uint8Array(12);
+    const view = new DataView(header.buffer);
+    const flags =
+      (options.config ? PACKET_FLAG_CONFIG : 0n) | (options.keyframe ? PACKET_FLAG_KEY_FRAME : 0n);
+    view.setBigUint64(0, flags, false);
+    view.setUint32(8, 2, false);
+    return {
+      kind: "frame",
+      header,
+      payload: new Uint8Array([0x00, payloadByte]),
+      config: Boolean(options.config),
+      keyframe: Boolean(options.keyframe),
+    };
+  };
+
+  let releaseCapture: ((value: boolean) => void) | undefined;
+  let pushPacket: ((packet: Extract<MirrorPacket, { kind: "frame" }>) => void) | undefined;
+  let capturedUdid = "";
+  const streamSpy = spyOn(iosCapture, "streamH264").mockImplementation(async (options) => {
+    capturedUdid = options.udid;
+    pushPacket = options.onPacket;
+    options.onHeader({ width: 828, height: 1792 });
+    options.onPacket(makeH264Packet(0x67, { config: true }));
+    options.onPacket(makeH264Packet(0x65, { keyframe: true }));
+    for (let i = 1; i <= 125; i++) {
+      options.onPacket(makeH264Packet(i));
+    }
+    return new Promise<boolean>((resolve) => {
+      releaseCapture = resolve;
+      options.signal.addEventListener("abort", () => resolve(true), { once: true });
+    });
+  });
+
+  const mockMux = await startMockUsbmuxMirror(sockPath, udid, (call) => {
+    if (call.method === "GET" && call.path === "/status") {
+      return { sessionId: "direct-h264-1", value: { ready: true } };
+    }
+    if (call.path === "/session/direct-h264-1/appium/settings") {
+      return { value: {} };
+    }
+    if (call.path === "/session/direct-h264-1/window/size") {
+      return { value: { width: 414, height: 896 } };
+    }
+    if (call.method === "GET" && call.path === "/screenshot") {
+      return { value: Buffer.from(JPEG_FRAME_1).toString("base64") };
+    }
+    return { value: null };
+  });
+
+  try {
+    const viewer1: MirrorEvent[] = [];
+    const unsub1 = iosMirror.subscribe(serial, (event) => viewer1.push(event));
+    await waitFor(() => viewer1.length >= 128);
+
+    expect(capturedUdid).toBe(udid);
+    expect(viewer1[0]).toEqual({
+      kind: "meta",
+      codec: "h264",
+      width: 828,
+      height: 1792,
+      deviceWidth: 414,
+      deviceHeight: 896,
+    });
+
+    // Late joiner gets H.264 meta + config + keyframe + capped 120 tailFrames = 123 events.
+    const viewer2: MirrorEvent[] = [];
+    const unsub2 = iosMirror.subscribe(serial, (event) => viewer2.push(event));
+    expect(viewer2).toHaveLength(123);
+    expect(viewer2[0]).toEqual(viewer1[0]);
+    expect(viewer2[1]?.kind === "frame" && viewer2[1].config).toBe(true);
+    expect(viewer2[2]?.kind === "frame" && viewer2[2].keyframe).toBe(true);
+    expect(viewer2[3]?.kind === "frame" ? viewer2[3].payload[1] : -1).toBe(1);
+    expect(viewer2[122]?.kind === "frame" ? viewer2[122].payload[1] : -1).toBe(120);
+
+    // Emit a new keyframe + one delta frame -> tailFrames resets and late joiner gets 4 events.
+    pushPacket?.(makeH264Packet(0x66, { keyframe: true }));
+    pushPacket?.(makeH264Packet(0x99));
+    const viewer2b: MirrorEvent[] = [];
+    const unsub2b = iosMirror.subscribe(serial, (event) => viewer2b.push(event));
+    expect(viewer2b).toHaveLength(4);
+    expect(viewer2b[2]?.kind === "frame" ? viewer2b[2].payload[1] : -1).toBe(0x66);
+    expect(viewer2b[3]?.kind === "frame" ? viewer2b[3].payload[1] : -1).toBe(0x99);
+
+    // Drop H.264 capture -> hub seamlessly falls back to JPEG meta + screenshot polling.
+    releaseCapture?.(true);
+    await waitFor(
+      () =>
+        viewer1.some((event) => event.kind === "meta" && event.codec === "jpeg") &&
+        viewer1.some(
+          (event) =>
+            event.kind === "frame" &&
+            event.payload.byteLength === JPEG_FRAME_1.byteLength &&
+            event.payload[0] === 0xff,
+        ),
+    );
+
+    // Late joiner after fallback receives JPEG meta + latest JPEG frame (zero stale H.264 frames).
+    const viewer3: MirrorEvent[] = [];
+    const unsub3 = iosMirror.subscribe(serial, (event) => viewer3.push(event));
+    expect(viewer3).toHaveLength(2);
+    expect(viewer3[0]).toEqual({
+      kind: "meta",
+      codec: "jpeg",
+      width: 414,
+      height: 896,
+      deviceWidth: 414,
+      deviceHeight: 896,
+    });
+    expect(viewer3[1]?.kind === "frame" ? viewer3[1].payload : null).toEqual(JPEG_FRAME_1);
+
+    unsub1();
+    unsub2();
+    unsub2b();
+    unsub3();
+  } finally {
+    releaseCapture?.(false);
+    streamSpy.mockRestore();
+    iosMirror.stopAll();
+    await mockMux.stop();
+  }
+});
+
+test("direct usbmuxd mirror transparently reconnects when WDA closes idle keep-alive control socket", async () => {
+  const udid = "00008110-001234567890009F";
+  const serial = `ios:${udid}`;
+  const { mjpegServerPort } = await ios.allocateIosPorts(udid);
+  const socketPath = join(cacheDir, "usbmuxd-idle");
+
+  delete process.env.AGENT_PHONE_APPIUM_URL;
+  process.env.AGENT_PHONE_USBMUX_SOCKET = socketPath;
+
+  let mjpegClient: Socket | undefined;
+  const mjpegServerSocket = createServer((connection) => {
+    mjpegClient = connection;
+    connection.once("data", () => {
+      connection.write(
+        Buffer.concat([
+          Buffer.from(
+            "HTTP/1.1 200 OK\r\nContent-Type: multipart/x-mixed-replace; boundary=BoundaryString\r\n\r\n",
+          ),
+          Buffer.from(mjpegPart(JPEG_FRAME_1)),
+        ]),
+      );
+    });
+  });
+  await new Promise<void>((resolve) => mjpegServerSocket.listen(0, "127.0.0.1", resolve));
+  const mjpegAddress = mjpegServerSocket.address();
+  if (!mjpegAddress || typeof mjpegAddress === "string") throw new Error("unexpected address");
+
+  let statusCount = 0;
+  const mockMux = await startMockUsbmuxMirror(
+    socketPath,
+    udid,
+    (call) => {
+      if (call.method === "GET" && call.path === "/status") {
+        statusCount += 1;
+        return { sessionId: `direct-idle-${statusCount}`, value: { ready: true } };
+      }
+      if (call.path === "/session/direct-idle-1/appium/settings") {
+        return { value: {} };
+      }
+      if (call.path === "/session/direct-idle-1/window/size") {
+        return { value: { width: 414, height: 896 } };
+      }
+      return { value: null };
+    },
+    { [mjpegServerPort]: mjpegAddress.port },
+  );
+
+  try {
+    const viewer: MirrorEvent[] = [];
+    const unsubscribe = iosMirror.subscribe(serial, (event) => viewer.push(event));
+    await waitFor(() => viewer.length >= 2);
+    expect(mockMux.connectPorts).toEqual([8100, mjpegServerPort]);
+
+    // Simulate WDA's RoutingHTTPServer dropping the idle keep-alive control socket.
+    mockMux.closeWdaSockets();
+    await Bun.sleep(20);
+
+    // Next touch tap must reconnect over usbmuxd and retry with the refreshed session prefix.
+    iosMirror.sendInput(serial, {
+      kind: "touch",
+      action: "down",
+      x: 207,
+      y: 448,
+      width: 414,
+      height: 896,
+    });
+    iosMirror.sendInput(serial, {
+      kind: "touch",
+      action: "up",
+      x: 207,
+      y: 448,
+      width: 414,
+      height: 896,
+    });
+    await waitFor(() =>
+      mockMux.wdaCalls.some(
+        (call) => call.method === "POST" && call.path === "/session/direct-idle-2/actions",
+      ),
+    );
+
+    // Drop the idle socket a second time and verify root-level HOME also reconnects and succeeds.
+    mockMux.closeWdaSockets();
+    await Bun.sleep(20);
+
+    iosMirror.sendInput(serial, { kind: "key", action: "down", keycode: 3, meta: 0 });
+    await waitFor(() =>
+      mockMux.wdaCalls.some((call) => call.method === "POST" && call.path === "/wda/homescreen"),
+    );
+
+    const tapAction = mockMux.wdaCalls.find(
+      (call) => call.method === "POST" && call.path === "/session/direct-idle-2/actions",
+    );
+    const tapActions = (
+      tapAction?.body.actions as { actions: Record<string, unknown>[] }[] | undefined
+    )?.[0]?.actions;
+    expect(tapActions).toEqual([
+      { type: "pointerMove", duration: 0, x: 207, y: 448 },
+      { type: "pointerDown", button: 0 },
+      { type: "pointerUp", button: 0 },
+    ]);
+    expect(mockMux.connectPorts).toEqual([8100, mjpegServerPort, 8100, 8100]);
+
+    unsubscribe();
+  } finally {
+    iosMirror.stopAll();
+    mjpegClient?.destroy();
+    await mockMux.stop();
+    await new Promise<void>((resolve) => mjpegServerSocket.close(() => resolve()));
+  }
+});
+
+test("direct usbmuxd mirror reconnect auto-restarts WDA via wdaRunner.ensureRunning after usbmuxd refusal without dropping the hub", async () => {
+  const udid = "00008110-00123456789000A0";
+  const serial = `ios:${udid}`;
+  const ports = await ios.allocateIosPorts(udid);
+  const socketPath = join(cacheDir, "usbmuxd-auto");
+
+  delete process.env.AGENT_PHONE_APPIUM_URL;
+  delete process.env.AGENT_PHONE_IOS_AUTOSTART;
+  process.env.AGENT_PHONE_USBMUX_SOCKET = socketPath;
+
+  let mjpegClient: Socket | undefined;
+  const mjpegServerSocket = createServer((connection) => {
+    mjpegClient = connection;
+    connection.once("data", () => {
+      connection.write(
+        Buffer.concat([
+          Buffer.from(
+            "HTTP/1.1 200 OK\r\nContent-Type: multipart/x-mixed-replace; boundary=BoundaryString\r\n\r\n",
+          ),
+          Buffer.from(mjpegPart(JPEG_FRAME_1)),
+        ]),
+      );
+    });
+  });
+  await new Promise<void>((resolve) => mjpegServerSocket.listen(0, "127.0.0.1", resolve));
+  const mjpegAddress = mjpegServerSocket.address();
+  if (!mjpegAddress || typeof mjpegAddress === "string") throw new Error("unexpected address");
+
+  let statusCount = 0;
+  const mockMux = await startMockUsbmuxMirror(
+    socketPath,
+    udid,
+    (call) => {
+      if (call.method === "GET" && call.path === "/status") {
+        statusCount += 1;
+        return { sessionId: `direct-restart-${statusCount}`, value: { ready: true } };
+      }
+      if (call.path === "/session/direct-restart-1/appium/settings") {
+        return { value: {} };
+      }
+      if (call.path === "/session/direct-restart-1/window/size") {
+        return { value: { width: 414, height: 896 } };
+      }
+      return { value: null };
+    },
+    { [ports.mjpegServerPort]: mjpegAddress.port },
+  );
+
+  const ensureCalls: Array<{ udid: string; physical: boolean; wdaLocalPort: number }> = [];
+  const ensureSpy = spyOn(wdaRunner, "ensureRunning").mockImplementation(
+    async (requestedUdid, physical, requestedPorts) => {
+      ensureCalls.push({
+        udid: requestedUdid,
+        physical,
+        wdaLocalPort: requestedPorts.wdaLocalPort,
+      });
+      mockMux.setWdaReachable(true);
+      return true;
+    },
+  );
+
+  try {
+    const viewer: MirrorEvent[] = [];
+    const unsubscribe = iosMirror.subscribe(serial, (event) => viewer.push(event));
+    await waitFor(() => viewer.length >= 2);
+    expect(iosMirror.activeCount()).toBe(1);
+
+    // Simulate macOS USB re-enumeration killing the WDA tunnel (usbmuxd Result 3).
+    mockMux.setWdaReachable(false);
+    mockMux.closeWdaSockets();
+    await Bun.sleep(20);
+
+    iosMirror.sendInput(serial, {
+      kind: "touch",
+      action: "down",
+      x: 207,
+      y: 448,
+      width: 414,
+      height: 896,
+    });
+    iosMirror.sendInput(serial, {
+      kind: "touch",
+      action: "up",
+      x: 207,
+      y: 448,
+      width: 414,
+      height: 896,
+    });
+
+    await waitFor(() =>
+      mockMux.wdaCalls.some(
+        (call) => call.method === "POST" && call.path === "/session/direct-restart-2/actions",
+      ),
+    );
+
+    expect(ensureCalls).toEqual([{ udid, physical: true, wdaLocalPort: ports.wdaLocalPort }]);
+    expect(iosMirror.activeCount()).toBe(1);
+    expect(viewer.some((event) => event.kind === "error" || event.kind === "closed")).toBe(false);
+
+    // Video stream remained alive throughout WDA recovery.
+    mjpegClient?.write(Buffer.from(mjpegPart(JPEG_FRAME_2)));
+    await waitFor(() => viewer.length >= 3);
+    expect(viewer[2]?.kind === "frame" ? viewer[2].payload : null).toEqual(JPEG_FRAME_2);
+
+    unsubscribe();
+  } finally {
+    ensureSpy.mockRestore();
+    iosMirror.stopAll();
+    mjpegClient?.destroy();
+    await mockMux.stop();
+    await new Promise<void>((resolve) => mjpegServerSocket.close(() => resolve()));
+  }
+});
+
+test("USB H.264 capture start proactively recovers WDA in the background when CoreMediaIO drops the tunnel", async () => {
+  if (process.platform !== "darwin") return;
+
+  const udid = "00008110-00123456789000A1";
+  const serial = `ios:${udid}`;
+  const socketPath = join(cacheDir, "usbmuxd-warm");
+
+  delete process.env.AGENT_PHONE_APPIUM_URL;
+  delete process.env.AGENT_PHONE_IOS_AUTOSTART;
+  process.env.AGENT_PHONE_USBMUX_SOCKET = socketPath;
+  process.env.AGENT_PHONE_IOS_CAPTURE = "1";
+
+  let statusCount = 0;
+  const mockMux = await startMockUsbmuxMirror(socketPath, udid, (call) => {
+    if (call.method === "GET" && call.path === "/status") {
+      statusCount += 1;
+      return { sessionId: `direct-h264-recover-${statusCount}`, value: { ready: true } };
+    }
+    if (call.path === "/session/direct-h264-recover-1/appium/settings") {
+      return { value: {} };
+    }
+    if (call.path === "/session/direct-h264-recover-1/window/size") {
+      return { value: { width: 414, height: 896 } };
+    }
+    return { value: null };
+  });
+
+  let ensureCount = 0;
+  const ensureSpy = spyOn(wdaRunner, "ensureRunning").mockImplementation(async () => {
+    ensureCount += 1;
+    mockMux.setWdaReachable(true);
+    return true;
+  });
+
+  let releaseCapture: ((value: boolean) => void) | undefined;
+  const streamSpy = spyOn(iosCapture, "streamH264").mockImplementation(async (options) => {
+    // CoreMediaIO USB descriptor switch drops the existing WDA tunnel right as video starts.
+    mockMux.setWdaReachable(false);
+    mockMux.closeWdaSockets();
+    options.onHeader({ width: 828, height: 1792 });
+    return new Promise<boolean>((resolve) => {
+      releaseCapture = resolve;
+      options.signal.addEventListener("abort", () => resolve(true), { once: true });
+    });
+  });
+
+  try {
+    const viewer: MirrorEvent[] = [];
+    const unsubscribe = iosMirror.subscribe(serial, (event) => viewer.push(event));
+
+    // Wait for H.264 meta and background WDA recovery without sending any user input yet.
+    await waitFor(() => viewer.some((event) => event.kind === "meta" && event.codec === "h264"));
+    await waitFor(() => ensureCount === 1 && statusCount >= 2);
+
+    // Subsequent touch input uses the proactively recovered WDA session with zero extra restarts.
+    iosMirror.sendInput(serial, {
+      kind: "touch",
+      action: "down",
+      x: 207,
+      y: 448,
+      width: 414,
+      height: 896,
+    });
+    iosMirror.sendInput(serial, {
+      kind: "touch",
+      action: "up",
+      x: 207,
+      y: 448,
+      width: 414,
+      height: 896,
+    });
+    await waitFor(() =>
+      mockMux.wdaCalls.some(
+        (call) => call.method === "POST" && call.path === "/session/direct-h264-recover-2/actions",
+      ),
+    );
+
+    expect(ensureCount).toBe(1);
+    expect(iosMirror.activeCount()).toBe(1);
+    expect(viewer.some((event) => event.kind === "error" || event.kind === "closed")).toBe(false);
+
+    unsubscribe();
+  } finally {
+    releaseCapture?.(false);
+    streamSpy.mockRestore();
+    ensureSpy.mockRestore();
     iosMirror.stopAll();
     await mockMux.stop();
   }

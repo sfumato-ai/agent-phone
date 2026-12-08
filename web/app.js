@@ -57,8 +57,6 @@ function showToast(text) {
   }, 2600);
 }
 
-const ANDROID_ONLY_HW_KEYS = new Set(["APP_SWITCH"]);
-
 function activePhones() {
   return [...state.phones.values()].filter((phone) => phone.state === "device");
 }
@@ -320,9 +318,8 @@ function renderFocus() {
   dom.takeBtn.hidden = status.kind === "controlling";
   dom.takeBtn.disabled = !status.canTake;
   dom.releaseBtn.hidden = status.kind !== "controlling";
-  const isIos = phone.platform === "ios";
   for (const button of dom.hwBar.querySelectorAll(".hw-btn")) {
-    button.disabled = !status.canDrive || (isIos && ANDROID_ONLY_HW_KEYS.has(button.dataset.hwKey));
+    button.disabled = !status.canDrive;
   }
 
   if (state.attachedFocusSerial !== serial) {

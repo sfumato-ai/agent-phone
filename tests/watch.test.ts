@@ -208,15 +208,19 @@ test("watch server serves static assets, phone inventory, lease API, video strea
   await waitFor(() => jsons.some((m) => m.type === "video.meta") && binaries.length >= 1);
 
   // Verify the binary frame matches web/decoder.js wire format: [1B len][serial][12B scrcpy header][payload].
-  const pkt = new Uint8Array(binaries[0]!);
-  const pktView = new DataView(binaries[0]!);
-  const serialLen = pkt[0]!;
-  expect(new TextDecoder().decode(pkt.subarray(1, 1 + serialLen))).toBe(SERIAL);
-  expect((pktView.getBigUint64(1 + serialLen, false) & PACKET_FLAG_CONFIG) !== 0n).toBe(true);
-  const payloadSize = pktView.getUint32(1 + serialLen + 8, false);
-  expect(Buffer.from(pkt.subarray(1 + serialLen + 12, 1 + serialLen + 12 + payloadSize))).toEqual(
-    configPayload,
-  );
+  const firstFrame = binaries[0];
+  expect(firstFrame).toBeDefined();
+  if (firstFrame) {
+    const pkt = new Uint8Array(firstFrame);
+    const pktView = new DataView(firstFrame);
+    const serialLen = pkt[0] ?? 0;
+    expect(new TextDecoder().decode(pkt.subarray(1, 1 + serialLen))).toBe(SERIAL);
+    expect((pktView.getBigUint64(1 + serialLen, false) & PACKET_FLAG_CONFIG) !== 0n).toBe(true);
+    const payloadSize = pktView.getUint32(1 + serialLen + 8, false);
+    expect(Buffer.from(pkt.subarray(1 + serialLen + 12, 1 + serialLen + 12 + payloadSize))).toEqual(
+      configPayload,
+    );
+  }
 
   ws.send(
     JSON.stringify({
@@ -401,7 +405,7 @@ test("watch server discovers iOS simulators, streams JPEG frames over WS, and fo
     await waitFor(() => jsons.some((m) => m.type === "control.error" && m.error === "not_leased"));
     expect(appiumCalls.some((c) => c.path.endsWith("/actions"))).toBe(false);
 
-    // Lease the simulator, send tap + HOME + BACK keys, verify Appium receives all three.
+    // Lease the simulator, send tap + HOME + BACK + APP_SWITCH keys, verify Appium receives all four.
     const leaseRes = await fetch(`${base}/api/phones/${encodeURIComponent(iosSerial)}/lease`, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
@@ -449,11 +453,20 @@ test("watch server discovers iOS simulators, streams JPEG frames over WS, and fo
         meta: 0,
       }),
     );
+    ws.send(
+      JSON.stringify({
+        type: "key",
+        serial: iosSerial,
+        action: "down",
+        keycode: 187,
+        meta: 0,
+      }),
+    );
 
     await waitFor(
       () =>
         appiumCalls.filter((c) => c.path.endsWith("/actions")).length >= 1 &&
-        appiumCalls.filter((c) => c.path.endsWith("/execute/sync")).length >= 2,
+        appiumCalls.filter((c) => c.path.endsWith("/execute/sync")).length >= 3,
     );
 
     const actionPayloads = appiumCalls
@@ -476,10 +489,15 @@ test("watch server discovers iOS simulators, streams JPEG frames over WS, and fo
         script: "mobile: dragFromToForDuration",
         args: [{ fromX: 0, fromY: 422, toX: 293, toY: 422, duration: 0.05 }],
       },
+      {
+        script: "mobile: dragFromToForDuration",
+        args: [{ fromX: 195, fromY: 843, toX: 195, toY: 574, duration: 0.05, holdDuration: 0.5 }],
+      },
     ]);
 
     const appJs = await (await fetch(`${base}/app.js`)).text();
-    expect(appJs).toContain('const ANDROID_ONLY_HW_KEYS = new Set(["APP_SWITCH"]);');
+    expect(appJs).not.toContain("ANDROID_ONLY_HW_KEYS");
+    expect(appJs).toContain("button.disabled = !status.canDrive;");
     expect(appJs).toContain("function activePhones()");
 
     ws.close();

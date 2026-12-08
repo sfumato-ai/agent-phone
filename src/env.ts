@@ -122,6 +122,10 @@ export function iosMjpegEnabled(): boolean {
   return process.env.AGENT_PHONE_IOS_MJPEG !== "0";
 }
 
+export function iosCaptureEnabled(): boolean {
+  return process.env.AGENT_PHONE_IOS_CAPTURE !== "0";
+}
+
 export function iosAutostartEnabled(): boolean {
   return process.env.AGENT_PHONE_IOS_AUTOSTART !== "0";
 }

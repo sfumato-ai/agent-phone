@@ -174,6 +174,25 @@ export type IosPorts = {
   derivedDataPath: string;
 };
 
+export type IosCaptureHeader = {
+  width: number;
+  height: number;
+};
+
+export type IosCaptureHandle = {
+  width: number;
+  height: number;
+  stop: () => void;
+};
+
+export type IosCaptureOptions = {
+  udid: string;
+  deviceName?: string;
+  signal: AbortSignal;
+  onHeader: (header: IosCaptureHeader) => void;
+  onPacket: (packet: Extract<MirrorPacket, { kind: "frame" }>) => void;
+};
+
 export type WdaSpawnedProcess = {
   exitCode?: number | null;
   unref(): void;
