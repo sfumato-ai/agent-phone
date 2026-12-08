@@ -50,6 +50,9 @@ export class PhoneDecoder {
     this.onUpdate = onUpdate;
     this.supported =
       typeof VideoDecoder !== "undefined" && typeof EncodedVideoChunk !== "undefined";
+    this.codecMode = "h264";
+    this.decodingImage = false;
+    this.disposed = false;
     this.decoder = null;
     this.codec = null;
     this.configBytes = null;
@@ -74,6 +77,23 @@ export class PhoneDecoder {
     if (canvas) this.canvases.delete(canvas);
   }
 
+  setCodec(codec) {
+    const mode = codec === "jpeg" ? "jpeg" : "h264";
+    if (this.codecMode === mode) return;
+    this.codecMode = mode;
+    if (mode === "jpeg") {
+      this.waitingForKey = false;
+      if (this.decoder) {
+        try {
+          if (this.decoder.state !== "closed") this.decoder.close();
+        } catch {}
+        this.decoder = null;
+      }
+    } else {
+      this.waitingForKey = true;
+    }
+  }
+
   setMetaDimensions(width, height) {
     if (width > 0 && height > 0 && (this.videoWidth !== width || this.videoHeight !== height)) {
       this.videoWidth = width;
@@ -83,6 +103,10 @@ export class PhoneDecoder {
   }
 
   handlePacket({ isConfig, isKeyframe, ptsUs, payload }) {
+    if (this.codecMode === "jpeg") {
+      this.#handleImagePacket(payload);
+      return;
+    }
     if (!this.supported) return;
 
     if (isConfig) {
@@ -154,6 +178,43 @@ export class PhoneDecoder {
     }
   }
 
+  #handleImagePacket(payload) {
+    if (this.disposed || this.decodingImage || !payload?.byteLength) return;
+    if (typeof createImageBitmap !== "function") return;
+    this.decodingImage = true;
+    const mime = payload[0] === 0x89 && payload[1] === 0x50 ? "image/png" : "image/jpeg";
+    const blob = new Blob([payload], { type: mime });
+    createImageBitmap(blob)
+      .then((bitmap) => {
+        try {
+          if (this.disposed) return;
+          const width = bitmap.width;
+          const height = bitmap.height;
+          if (width <= 0 || height <= 0) return;
+
+          const changed =
+            !this.hasFrame || this.videoWidth !== width || this.videoHeight !== height;
+          this.videoWidth = width;
+          this.videoHeight = height;
+          this.hasFrame = true;
+
+          if (this.backingCanvas.width !== width || this.backingCanvas.height !== height) {
+            this.backingCanvas.width = width;
+            this.backingCanvas.height = height;
+          }
+          this.backingCtx?.drawImage(bitmap, 0, 0, width, height);
+          for (const canvas of this.canvases) this.#blitTo(canvas);
+          if (changed) this.#emitUpdate();
+        } finally {
+          bitmap.close();
+        }
+      })
+      .catch(() => {})
+      .finally(() => {
+        this.decodingImage = false;
+      });
+  }
+
   #emitUpdate() {
     this.onUpdate(this.serial, {
       width: this.videoWidth,
@@ -173,6 +234,8 @@ export class PhoneDecoder {
   }
 
   dispose() {
+    this.disposed = true;
+    this.decodingImage = false;
     this.canvases.clear();
     this.configBytes = null;
     this.videoWidth = 0;

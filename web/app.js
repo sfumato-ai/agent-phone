@@ -57,6 +57,8 @@ function showToast(text) {
   }, 2600);
 }
 
+const ANDROID_ONLY_HW_KEYS = new Set(["BACK", "APP_SWITCH"]);
+
 function phoneTitle(phone) {
   return phone?.name || phone?.model || phone?.serial || "—";
 }
@@ -64,7 +66,12 @@ function phoneTitle(phone) {
 function phoneMeta(phone) {
   const parts = [];
   if (phone.model) parts.push(phone.model);
-  if (phone.android) parts.push(`Android ${phone.android}`);
+  if (phone.platform === "ios") {
+    parts.push(phone.osVersion ? `iOS ${phone.osVersion}` : "iOS");
+    if (phone.kind === "simulator") parts.push("sim");
+  } else if (phone.android) {
+    parts.push(`Android ${phone.android}`);
+  }
   if (typeof phone.battery === "number") parts.push(`${phone.battery}%`);
   if (typeof phone.tempC === "number") parts.push(`${Math.round(phone.tempC)}°C`);
   return parts.join(" · ") || phone.serial;
@@ -296,8 +303,9 @@ function renderFocus() {
   dom.takeBtn.hidden = status.kind === "controlling";
   dom.takeBtn.disabled = !status.canTake;
   dom.releaseBtn.hidden = status.kind !== "controlling";
+  const isIos = phone.platform === "ios";
   for (const btn of dom.hwBar.querySelectorAll(".hw-btn")) {
-    btn.disabled = !status.canDrive;
+    btn.disabled = !status.canDrive || (isIos && ANDROID_ONLY_HW_KEYS.has(btn.dataset.hwKey));
   }
 
   if (state.attachedFocusSerial !== serial) {
@@ -406,7 +414,9 @@ function connectWs() {
       else renderFocus();
       syncWatches();
     } else if (msg.type === "video.meta") {
-      ensureDecoder(msg.serial).setMetaDimensions(msg.width, msg.height);
+      const dec = ensureDecoder(msg.serial);
+      dec.setCodec(msg.codec || "h264");
+      dec.setMetaDimensions(msg.width, msg.height);
       state.videoStates.set(msg.serial, {
         phase: "streaming",
         width: msg.width,
