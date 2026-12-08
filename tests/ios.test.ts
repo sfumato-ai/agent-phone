@@ -342,6 +342,7 @@ test("concurrent physical and simulated devices get distinct WDA ports, derived 
   expect(usbCaps).toMatchObject({
     "appium:wdaRemotePort": 8100,
     "appium:xcodeOrgId": "TEAM123456",
+    "appium:allowProvisioningUpdates": true,
     "appium:xcodeSigningId": "Apple Development",
     "appium:updatedWDABundleId": "com.example.wda",
     "appium:settings[shouldUseCompactResponses]": false,

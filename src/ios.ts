@@ -132,7 +132,10 @@ export async function buildIosCapabilities(udid: string, physical: boolean) {
     "appium:wdaLocalPort": wdaLocalPort,
     "appium:mjpegServerPort": mjpegServerPort,
     ...(physical && { "appium:wdaRemotePort": 8100 }),
-    ...(signing.xcodeOrgId && { "appium:xcodeOrgId": signing.xcodeOrgId }),
+    ...(signing.xcodeOrgId && {
+      "appium:xcodeOrgId": signing.xcodeOrgId,
+      "appium:allowProvisioningUpdates": true,
+    }),
     ...(signing.xcodeSigningId && { "appium:xcodeSigningId": signing.xcodeSigningId }),
     ...(signing.updatedWDABundleId && { "appium:updatedWDABundleId": signing.updatedWDABundleId }),
     "appium:derivedDataPath": derivedDataPath,
