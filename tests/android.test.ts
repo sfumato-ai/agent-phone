@@ -119,7 +119,11 @@ test("listDevices probes device_name, Android release, battery, and temperature 
   process.env.AGENT_PHONE_ADB_HOST = "127.0.0.1";
   process.env.AGENT_PHONE_ADB_PORT = String(fake.port);
   try {
-    fake.rows = ["0a1b2c3d device product:j7 model:SM_J730F", "R58M9999 unauthorized"];
+    fake.rows = [
+      "0a1b2c3d device product:j7 model:SM_J730F",
+      "emulator-5554 device product:sdk model:Pixel_8",
+      "R58M9999 unauthorized",
+    ];
     fake.shells["0a1b2c3d"] = [
       "1",
       "9",
@@ -127,23 +131,49 @@ test("listDevices probes device_name, Android release, battery, and temperature 
       "  level: 91",
       "  temperature: 295",
     ].join("\n");
+    fake.shells["emulator-5554"] = [
+      "1",
+      "15",
+      "device_name: Pixel 8",
+      "  level: 100",
+      "  temperature: 250",
+    ].join("\n");
     expect(await listDevices()).toEqual([
       {
         serial: "0a1b2c3d",
         state: "device",
         model: "SM_J730F",
+        platform: "android",
+        kind: "usb",
         name: "Galaxy J7",
         android: "9",
+        osVersion: "9",
         battery: 91,
         tempC: 29.5,
+        problem: null,
+      },
+      {
+        serial: "emulator-5554",
+        state: "device",
+        model: "Pixel_8",
+        platform: "android",
+        kind: "emulator",
+        name: "Pixel 8",
+        android: "15",
+        osVersion: "15",
+        battery: 100,
+        tempC: 25,
         problem: null,
       },
       {
         serial: "R58M9999",
         state: "unauthorized",
         model: "",
+        platform: "android",
+        kind: "usb",
         name: "",
         android: "",
+        osVersion: "",
         battery: null,
         tempC: null,
         problem: "unauthorized",

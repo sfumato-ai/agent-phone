@@ -2,7 +2,7 @@ import { resolve } from "node:path";
 import { SaxesParser } from "saxes";
 import * as adb from "./adb";
 import { AdbError } from "./adb";
-import type { ActionFlags, DeviceFacts, DeviceInfo, Selector } from "./types";
+import type { ActionFlags, DeviceFacts, DeviceInfo, Phone, Selector } from "./types";
 import { UiAutomator } from "./uiautomator";
 
 export const KEYS: Record<string, number> = {
@@ -104,20 +104,25 @@ async function askFacts(serial: string): Promise<DeviceFacts | null> {
 }
 
 export async function listDevices(probe = true): Promise<DeviceInfo[]> {
-  const listed = await adb.devices();
+  const listed = (await adb.devices()).map(
+    (device): DeviceInfo => ({
+      ...device,
+      platform: "android",
+      kind: device.serial.startsWith("emulator-") ? "emulator" : "usb",
+    }),
+  );
   if (!probe) return listed;
   return Promise.all(
-    listed.map(async ({ serial, state, model }): Promise<DeviceInfo> => {
-      const facts = state === "device" ? await askFacts(serial) : null;
+    listed.map(async (device): Promise<DeviceInfo> => {
+      const facts = device.state === "device" ? await askFacts(device.serial) : null;
       return {
-        serial,
-        state,
-        model,
+        ...device,
         name: facts?.name ?? "",
         android: facts?.android ?? "",
+        osVersion: facts?.android ?? "",
         battery: facts?.battery ?? null,
         tempC: facts?.tempC ?? null,
-        problem: diagnose(state, facts),
+        problem: diagnose(device.state, facts),
       };
     }),
   );
@@ -176,7 +181,7 @@ function one(controls: Control[]): Control {
 
 type Bounds = { left: number; top: number; right: number; bottom: number };
 
-export class Android {
+export class Android implements Phone {
   private readonly helper: UiAutomator;
 
   constructor(private readonly serial: string) {

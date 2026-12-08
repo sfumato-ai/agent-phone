@@ -114,6 +114,46 @@ test("public command arguments preserve IDs, Unicode, empty fields and literal d
       ["wait", ...phone, "--id", "done"],
       ["wait", ...phone, "--until", JSON.stringify({ see: { id: "done" } })],
     ],
+    [
+      ["open", "ios:00008101-000123450000021E", why, "--fresh", "com.example.my-app"],
+      ["open", "ios:00008101-000123450000021E", why, "--fresh", "--", "com.example.my-app"],
+    ],
+    [
+      ["key", "ios-sim:booted-id", why, "LOCK"],
+      ["key", "ios-sim:booted-id", why, "--", "LOCK"],
+    ],
+    [
+      ["key", "ios-sim:booted-id", why, "UNLOCK"],
+      ["key", "ios-sim:booted-id", why, "--", "UNLOCK"],
+    ],
+    [
+      [
+        "push",
+        "ios:00008101-000123450000021E",
+        why,
+        "photo.jpg",
+        "@com.example.my-app:Documents/photo.jpg",
+      ],
+      [
+        "push",
+        "ios:00008101-000123450000021E",
+        why,
+        "--",
+        "photo.jpg",
+        "@com.example.my-app:Documents/photo.jpg",
+      ],
+    ],
+    [
+      ["pull", "ios-sim:booted-id", why, "@com.example.my-app:Documents/photo.jpg", "local.jpg"],
+      [
+        "pull",
+        "ios-sim:booted-id",
+        why,
+        "--",
+        "@com.example.my-app:Documents/photo.jpg",
+        "local.jpg",
+      ],
+    ],
   ];
   for (const [args, expected] of cases) expect(plan(args)).toEqual(expected);
 });
@@ -137,7 +177,11 @@ test("invalid commands exit with a JSON usage error before accessing Redis", asy
     ["key", "emu", "NONEXISTENT_KEY", "--why", "review"],
     ["key", "emu", "BACK", "--meta", "bad", "--why", "review"],
     ["push", "emu", "local.mp4", "relative/path.mp4", "--why", "review"],
+    ["push", "emu", "local.mp4", "@com.example.app:Documents/a.mp4", "--why", "review"],
+    ["push", "emu", "local.mp4", "/sdcard/../etc/passwd", "--why", "review"],
+    ["push", "ios:abc", "local.mp4", "@com.example.app:../secret", "--why", "review"],
     ["pull", "emu", "relative/path.mp4", "local.mp4", "--why", "review"],
+    ["pull", "ios-sim:abc", "@badbundle:Documents/a.mp4", "local.mp4", "--why", "review"],
   ]) {
     const result = await call(...args);
     expect(result.status).toBe(2);
