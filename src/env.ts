@@ -55,12 +55,12 @@ export function localLeaseDir(): string {
   return process.env.AGENT_PHONE_LOCAL_STATE ?? join(homedir(), ".agent-phone", "local-leases");
 }
 
-export function appiumUrl(): string {
+function loopbackHttpUrl(name: string, fallback: string): string {
   let url: URL;
   try {
-    url = new URL(process.env.AGENT_PHONE_APPIUM_URL?.trim() || "http://127.0.0.1:4723");
+    url = new URL(process.env[name]?.trim() || fallback);
   } catch {
-    throw new Error("AGENT_PHONE_APPIUM_URL must be a loopback HTTP address.");
+    throw new Error(`${name} must be a loopback HTTP address.`);
   }
   if (
     url.protocol !== "http:" ||
@@ -70,9 +70,13 @@ export function appiumUrl(): string {
     url.search ||
     url.hash
   ) {
-    throw new Error("AGENT_PHONE_APPIUM_URL must be a loopback HTTP address.");
+    throw new Error(`${name} must be a loopback HTTP address.`);
   }
   return url.href.replace(/\/+$/, "");
+}
+
+export function appiumUrl(): string {
+  return loopbackHttpUrl("AGENT_PHONE_APPIUM_URL", "http://127.0.0.1:4723");
 }
 
 export function iosSigningConfig(): {
@@ -128,6 +132,15 @@ export function iosCaptureEnabled(): boolean {
 
 export function iosAutostartEnabled(): boolean {
   return process.env.AGENT_PHONE_IOS_AUTOSTART !== "0";
+}
+
+export function iosHidEnabled(): boolean {
+  if (process.env.AGENT_PHONE_IOS_HID === "0") return false;
+  return iosDirectEnabled();
+}
+
+export function iosTunneldUrl(): string {
+  return loopbackHttpUrl("AGENT_PHONE_IOS_TUNNELD_URL", "http://127.0.0.1:49151");
 }
 
 export function iosCacheRoot(): string {

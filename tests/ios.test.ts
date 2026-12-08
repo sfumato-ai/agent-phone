@@ -1,4 +1,4 @@
-import { afterEach, beforeEach, expect, mock, test } from "bun:test";
+import { afterEach, beforeEach, expect, mock, spyOn, test } from "bun:test";
 import { chmod, mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { createServer as createHttpServer, type Server as HttpServer } from "node:http";
 import { createConnection, createServer, type Server } from "node:net";
@@ -15,7 +15,8 @@ import {
   resolveIosKey,
   validateIosRemotePath,
 } from "../src/ios";
-import type { UiControl, WdaSourceNode } from "../src/types";
+import * as iosHid from "../src/ios-hid";
+import type { IosHidClient, UiControl, WdaSourceNode } from "../src/types";
 import * as usbmux from "../src/usbmux";
 
 const key = "element-6066-11e4-a52e-4f735466cecf";
@@ -43,6 +44,7 @@ const envKeys = [
   "AGENT_PHONE_WDA_SOCKET",
   "AGENT_PHONE_IOS_DIRECT",
   "AGENT_PHONE_IOS_MJPEG",
+  "AGENT_PHONE_IOS_HID",
   "XDG_CACHE_HOME",
   "AGENT_PHONE_IOS_TEAM_ID",
   "AGENT_PHONE_IOS_SIGNING_ID",
@@ -95,6 +97,7 @@ function appium(reply: (call: Call) => Response) {
 beforeEach(async () => {
   cache = await mkdtemp(join(tmpdir(), "iphone-client-test-"));
   process.env.XDG_CACHE_HOME = cache;
+  process.env.AGENT_PHONE_IOS_HID = "0";
   phone = new IPhone("sim", false);
   beforeInput.mockClear();
   calls.length = 0;
@@ -1720,5 +1723,134 @@ test("direct WDA screenshot grabs native JPEG over usbmuxd MJPEG without hitting
   } finally {
     await mockWithMjpeg.stop();
     await new Promise<void>((resolve) => mjpegTcp.close(() => resolve()));
+  }
+});
+
+test("physical CLI key, selector tap, coordinate tap, and swipe use IndigoHID when available and fall back to WDA", async () => {
+  const udid = "00008110-00123456789000H9";
+  const sockPath = join(cache, "usbmuxd-cli-hid");
+  process.env.AGENT_PHONE_USBMUX_SOCKET = sockPath;
+  process.env.AGENT_PHONE_IOS_HID = "1";
+
+  const hidActions: Array<Record<string, unknown>> = [];
+  let failHidConnect = false;
+  const hidConnectSpy = spyOn(iosHid, "connect").mockImplementation(async () => {
+    if (failHidConnect) throw new Error("hid_unavailable");
+    const mockClient: IosHidClient = {
+      endpoint: { host: "::1", rsdPort: 58783, indigoPort: 58901 },
+      isOpen: true,
+      sendDigitizer() {},
+      sendButton() {},
+      async tap(normalizedX, normalizedY, holdMs) {
+        hidActions.push({ kind: "tap", x: normalizedX, y: normalizedY, holdMs });
+      },
+      async drag(startX, startY, endX, endY, options) {
+        hidActions.push({
+          kind: "drag",
+          startX,
+          startY,
+          endX,
+          endY,
+          steps: options?.steps,
+          durationMs: options?.durationMs,
+        });
+      },
+      async pressButton() {},
+      async pressHome() {
+        hidActions.push({ kind: "button", name: "home" });
+      },
+      async pressAppSwitcher() {
+        hidActions.push({ kind: "button", name: "appSwitcher" });
+      },
+      async pressVolumeUp() {
+        hidActions.push({ kind: "button", name: "volumeUp" });
+      },
+      async pressVolumeDown() {
+        hidActions.push({ kind: "button", name: "volumeDown" });
+      },
+      async pressLock() {
+        hidActions.push({ kind: "button", name: "lock" });
+      },
+      async flushAndClose(drainMs) {
+        hidActions.push({ kind: "flushAndClose", drainMs });
+      },
+      close() {},
+    };
+    return mockClient;
+  });
+
+  const mockMux = await startMockUsbmuxWda(sockPath, udid, ({ method, path }) => {
+    if (method === "GET" && path === "/status") {
+      return { sessionId: "cli-hid-1", value: { ready: true } };
+    }
+    if (method === "GET" && path === "/source?format=xml&excluded_attributes=visible") {
+      return {
+        value:
+          '<XCUIElementTypeApplication x="0" y="0" width="400" height="800"><XCUIElementTypeButton label="Settings" name="settings" enabled="true" hittable="true" x="100" y="200" width="200" height="100" /></XCUIElementTypeApplication>',
+      };
+    }
+    return { value: null };
+  });
+
+  try {
+    const firstPhone = new IPhone(udid, true);
+    try {
+      await firstPhone.drive("key", ["HOME"], undefined, beforeInput);
+      expect(mockMux.wdaCalls).toHaveLength(0);
+    } finally {
+      await firstPhone.close();
+    }
+
+    const secondPhone = new IPhone(udid, true);
+    try {
+      const control = await secondPhone.drive("tap", [], { text: "Settings" }, beforeInput);
+      expect(control).toMatchObject({ text: "Settings", center: [200, 250] });
+    } finally {
+      await secondPhone.close();
+    }
+    expect(mockMux.wdaCalls.some((call) => call.path.endsWith("/actions"))).toBe(false);
+
+    const wdaCallsBeforeCoords = mockMux.wdaCalls.length;
+    const thirdPhone = new IPhone(udid, true);
+    try {
+      await thirdPhone.drive("tap", ["100", "400"], undefined, beforeInput);
+      await thirdPhone.drive("swipe", ["100", "600", "100", "200"], undefined, beforeInput);
+    } finally {
+      await thirdPhone.close();
+    }
+    expect(mockMux.wdaCalls.length).toBe(wdaCallsBeforeCoords);
+
+    expect(hidActions).toEqual([
+      { kind: "button", name: "home" },
+      { kind: "flushAndClose", drainMs: 60 },
+      { kind: "tap", x: 0.5, y: 250 / 800, holdMs: 30 },
+      { kind: "flushAndClose", drainMs: 60 },
+      { kind: "tap", x: 0.25, y: 0.5, holdMs: 30 },
+      { kind: "flushAndClose", drainMs: 60 },
+      {
+        kind: "drag",
+        startX: 0.25,
+        startY: 0.75,
+        endX: 0.25,
+        endY: 0.25,
+        steps: 12,
+        durationMs: 250,
+      },
+      { kind: "flushAndClose", drainMs: 60 },
+    ]);
+
+    failHidConnect = true;
+    const fallbackPhone = new IPhone(udid, true);
+    try {
+      await fallbackPhone.drive("key", ["HOME"], undefined, beforeInput);
+      await fallbackPhone.drive("tap", ["100", "400"], undefined, beforeInput);
+    } finally {
+      await fallbackPhone.close();
+    }
+    expect(mockMux.wdaCalls.some((call) => call.path === "/wda/homescreen")).toBe(true);
+    expect(mockMux.wdaCalls.some((call) => call.path === "/session/cli-hid-1/actions")).toBe(true);
+  } finally {
+    hidConnectSpy.mockRestore();
+    await mockMux.stop();
   }
 });

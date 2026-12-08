@@ -223,3 +223,100 @@ export type WdaStartOptions = {
   spawn?: WdaSpawnFn;
   probe?: () => Promise<boolean>;
 };
+
+export type XpcTaggedValue =
+  | { kind: "int64"; value: bigint }
+  | { kind: "uint64"; value: bigint }
+  | { kind: "date"; nanoseconds: bigint }
+  | { kind: "uuid"; bytes: Uint8Array }
+  | { kind: "fd"; value: number }
+  | { kind: "shmem"; length: number }
+  | { kind: "fileTransfer"; messageId: bigint; value: XpcValue };
+
+export type XpcValue =
+  | null
+  | boolean
+  | number
+  | string
+  | Uint8Array
+  | XpcTaggedValue
+  | XpcValue[]
+  | XpcDictionary;
+
+export type XpcDictionary = {
+  [key: string]: XpcValue;
+};
+
+export type XpcWrapperFrame = {
+  flags: number;
+  messageId: bigint;
+  payload: XpcValue | undefined;
+};
+
+export type RemotectlDevice = {
+  udid: string;
+  interfaceName?: string;
+  hasIndigoService: boolean;
+};
+
+export type RemotectlDumpstate = {
+  localHostUuid?: string;
+  devices: RemotectlDevice[];
+};
+
+export type IosHidEndpoint = {
+  host: string;
+  rsdPort: number;
+  indigoPort: number;
+};
+
+export type IosHidDigitizerEventType = "start" | "move" | "end";
+
+export type IosHidButtonState = "down" | "up" | "canceled";
+
+export type IosHidEdge = "none" | "top" | "left" | "bottom" | "right";
+
+export type IosHidDragOptions = {
+  steps?: number;
+  durationMs?: number;
+  edge?: IosHidEdge;
+  signal?: AbortSignal;
+};
+
+export interface IosHidClient {
+  readonly endpoint: IosHidEndpoint;
+  readonly isOpen: boolean;
+  sendDigitizer(
+    normalizedX: number,
+    normalizedY: number,
+    eventType: IosHidDigitizerEventType,
+    edge?: IosHidEdge,
+  ): void;
+  sendButton(usagePage: number, usageCode: number, state: IosHidButtonState): void;
+  tap(
+    normalizedX: number,
+    normalizedY: number,
+    holdMs?: number,
+    signal?: AbortSignal,
+  ): Promise<void>;
+  drag(
+    startX: number,
+    startY: number,
+    endX: number,
+    endY: number,
+    options?: IosHidDragOptions,
+  ): Promise<void>;
+  pressButton(
+    usagePage: number,
+    usageCode: number,
+    holdMs?: number,
+    signal?: AbortSignal,
+  ): Promise<void>;
+  pressHome(signal?: AbortSignal): Promise<void>;
+  pressAppSwitcher(signal?: AbortSignal): Promise<void>;
+  pressVolumeUp(signal?: AbortSignal): Promise<void>;
+  pressVolumeDown(signal?: AbortSignal): Promise<void>;
+  pressLock(signal?: AbortSignal): Promise<void>;
+  flushAndClose(drainMs?: number): Promise<void>;
+  close(): void;
+}

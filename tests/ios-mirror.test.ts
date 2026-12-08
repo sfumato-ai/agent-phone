@@ -6,8 +6,9 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import * as ios from "../src/ios";
 import * as iosCapture from "../src/ios-capture";
+import * as iosHid from "../src/ios-hid";
 import * as iosMirror from "../src/ios-mirror";
-import type { MirrorEvent, MirrorPacket } from "../src/types";
+import type { IosHidClient, MirrorEvent, MirrorPacket } from "../src/types";
 import * as usbmux from "../src/usbmux";
 import * as wdaRunner from "../src/wda-runner";
 
@@ -29,6 +30,8 @@ const savedEnv = {
   iosDirect: process.env.AGENT_PHONE_IOS_DIRECT,
   iosCapture: process.env.AGENT_PHONE_IOS_CAPTURE,
   iosAutostart: process.env.AGENT_PHONE_IOS_AUTOSTART,
+  iosHid: process.env.AGENT_PHONE_IOS_HID,
+  tunneldUrl: process.env.AGENT_PHONE_IOS_TUNNELD_URL,
 };
 
 type Call = { method: string; path: string; body: Record<string, unknown> };
@@ -91,6 +94,7 @@ beforeEach(async () => {
   cacheDir = await mkdtemp(join(tmpdir(), "agent-phone-ios-mirror-"));
   process.env.XDG_CACHE_HOME = cacheDir;
   process.env.AGENT_PHONE_IOS_CAPTURE = "0";
+  process.env.AGENT_PHONE_IOS_HID = "0";
   calls = [];
   appiumServer = undefined;
   mjpegServer = undefined;
@@ -114,6 +118,10 @@ afterEach(async () => {
   else process.env.AGENT_PHONE_IOS_CAPTURE = savedEnv.iosCapture;
   if (savedEnv.iosAutostart === undefined) delete process.env.AGENT_PHONE_IOS_AUTOSTART;
   else process.env.AGENT_PHONE_IOS_AUTOSTART = savedEnv.iosAutostart;
+  if (savedEnv.iosHid === undefined) delete process.env.AGENT_PHONE_IOS_HID;
+  else process.env.AGENT_PHONE_IOS_HID = savedEnv.iosHid;
+  if (savedEnv.tunneldUrl === undefined) delete process.env.AGENT_PHONE_IOS_TUNNELD_URL;
+  else process.env.AGENT_PHONE_IOS_TUNNELD_URL = savedEnv.tunneldUrl;
   await rm(cacheDir, { recursive: true, force: true });
 });
 
@@ -2113,6 +2121,374 @@ test("macOS USB H.264 capture starts before WDA, streams immediately, and queues
     releaseWindowSize?.();
     releaseCapture?.(false);
     streamSpy.mockRestore();
+    iosMirror.stopAll();
+    await mockMux.stop();
+  }
+});
+
+type RecordedHidEvent =
+  | { kind: "digitizer"; x: number; y: number; eventType: string; timestampMs: number }
+  | { kind: "tap"; x: number; y: number; holdMs: number }
+  | {
+      kind: "drag";
+      startX: number;
+      startY: number;
+      endX: number;
+      endY: number;
+      steps?: number;
+      durationMs?: number;
+    }
+  | { kind: "button"; name: string };
+
+function createMockHidClient(): {
+  client: IosHidClient;
+  events: RecordedHidEvent[];
+  setOpen: (open: boolean) => void;
+  closeCount: () => number;
+} {
+  let open = true;
+  let closedTimes = 0;
+  const events: RecordedHidEvent[] = [];
+
+  const client: IosHidClient = {
+    endpoint: { host: "::1", rsdPort: 58783, indigoPort: 58900 },
+    get isOpen() {
+      return open;
+    },
+    sendDigitizer(normalizedX, normalizedY, eventType) {
+      if (!open) throw new Error("hid_closed");
+      events.push({
+        kind: "digitizer",
+        x: normalizedX,
+        y: normalizedY,
+        eventType,
+        timestampMs: performance.now(),
+      });
+    },
+    sendButton() {
+      if (!open) throw new Error("hid_closed");
+    },
+    async tap(normalizedX, normalizedY, holdMs = 30) {
+      if (!open) throw new Error("hid_closed");
+      events.push({ kind: "tap", x: normalizedX, y: normalizedY, holdMs });
+    },
+    async drag(startX, startY, endX, endY, options) {
+      if (!open) throw new Error("hid_closed");
+      events.push({
+        kind: "drag",
+        startX,
+        startY,
+        endX,
+        endY,
+        steps: options?.steps,
+        durationMs: options?.durationMs,
+      });
+    },
+    async pressButton() {
+      if (!open) throw new Error("hid_closed");
+    },
+    async pressHome() {
+      if (!open) throw new Error("hid_closed");
+      events.push({ kind: "button", name: "home" });
+    },
+    async pressAppSwitcher() {
+      if (!open) throw new Error("hid_closed");
+      events.push({ kind: "button", name: "appSwitcher" });
+    },
+    async pressVolumeUp() {
+      if (!open) throw new Error("hid_closed");
+      events.push({ kind: "button", name: "volumeUp" });
+    },
+    async pressVolumeDown() {
+      if (!open) throw new Error("hid_closed");
+      events.push({ kind: "button", name: "volumeDown" });
+    },
+    async pressLock() {
+      if (!open) throw new Error("hid_closed");
+      events.push({ kind: "button", name: "lock" });
+    },
+    async flushAndClose() {
+      open = false;
+      closedTimes += 1;
+    },
+    close() {
+      open = false;
+      closedTimes += 1;
+    },
+  };
+
+  return {
+    client,
+    events,
+    setOpen: (nextOpen: boolean) => {
+      open = nextOpen;
+    },
+    closeCount: () => closedTimes,
+  };
+}
+
+test("HID-backed mirror streams real-time 60Hz drag, delays synthetic click END, handles bottom bar, scroll, buttons, and Back", async () => {
+  const udid = "00008110-00123456789000H1";
+  const serial = `ios:${udid}`;
+  const sockPath = join(cacheDir, "usbmuxd-hid-1");
+
+  delete process.env.AGENT_PHONE_APPIUM_URL;
+  process.env.AGENT_PHONE_USBMUX_SOCKET = sockPath;
+  process.env.AGENT_PHONE_IOS_HID = "1";
+
+  const mockHid = createMockHidClient();
+  const hidConnectSpy = spyOn(iosHid, "connect").mockResolvedValue(mockHid.client);
+
+  let sourceXml =
+    '<App><XCUIElementTypeNavigationBar><XCUIElementTypeButton name="Back" enabled="true" x="8" y="44" width="60" height="44" /></XCUIElementTypeNavigationBar></App>';
+
+  const mockMux = await startMockUsbmuxMirror(sockPath, udid, (call) => {
+    if (call.method === "GET" && call.path === "/status") {
+      return { sessionId: "direct-hid-1", value: { ready: true } };
+    }
+    if (call.path === "/session/direct-hid-1/appium/settings") {
+      return { value: {} };
+    }
+    if (call.path === "/session/direct-hid-1/window/size") {
+      return { value: { width: 400, height: 800 } };
+    }
+    if (call.path === "/screenshot") {
+      return { value: Buffer.from(JPEG_FRAME_1).toString("base64") };
+    }
+    if (call.path === "/source?format=xml&excluded_attributes=visible") {
+      return { value: sourceXml };
+    }
+    return { value: null };
+  });
+
+  try {
+    const events: MirrorEvent[] = [];
+    const unsubscribe = iosMirror.subscribe(serial, (event) => events.push(event));
+    await waitFor(() => events.length >= 2 && hidConnectSpy.mock.calls.length === 1);
+    await Bun.sleep(10);
+
+    iosMirror.sendInput(serial, {
+      kind: "touch",
+      action: "down",
+      x: 100,
+      y: 400,
+      width: 400,
+      height: 800,
+    });
+    iosMirror.sendInput(serial, {
+      kind: "touch",
+      action: "move",
+      x: 150,
+      y: 350,
+      width: 400,
+      height: 800,
+    });
+    iosMirror.sendInput(serial, {
+      kind: "touch",
+      action: "move",
+      x: 200,
+      y: 300,
+      width: 400,
+      height: 800,
+    });
+    iosMirror.sendInput(serial, {
+      kind: "touch",
+      action: "up",
+      x: 200,
+      y: 300,
+      width: 400,
+      height: 800,
+    });
+
+    expect(
+      mockHid.events.map((event) =>
+        event.kind === "digitizer"
+          ? { kind: event.kind, x: event.x, y: event.y, eventType: event.eventType }
+          : event,
+      ),
+    ).toEqual([
+      { kind: "digitizer", x: 0.25, y: 0.5, eventType: "start" },
+      { kind: "digitizer", x: 0.375, y: 0.4375, eventType: "move" },
+      { kind: "digitizer", x: 0.5, y: 0.375, eventType: "move" },
+      { kind: "digitizer", x: 0.5, y: 0.375, eventType: "end" },
+    ]);
+
+    mockHid.events.length = 0;
+    iosMirror.sendInput(serial, {
+      kind: "touch",
+      action: "down",
+      x: 200,
+      y: 400,
+      width: 400,
+      height: 800,
+    });
+    iosMirror.sendInput(serial, {
+      kind: "touch",
+      action: "up",
+      x: 200,
+      y: 400,
+      width: 400,
+      height: 800,
+    });
+    expect(mockHid.events).toHaveLength(1);
+    await waitFor(() => mockHid.events.length === 2);
+    const startEvent = mockHid.events[0];
+    const endEvent = mockHid.events[1];
+    expect(startEvent?.kind === "digitizer" && startEvent.eventType === "start").toBe(true);
+    expect(endEvent?.kind === "digitizer" && endEvent.eventType === "end").toBe(true);
+    if (startEvent?.kind === "digitizer" && endEvent?.kind === "digitizer") {
+      expect(endEvent.timestampMs - startEvent.timestampMs).toBeGreaterThanOrEqual(20);
+    }
+
+    mockHid.events.length = 0;
+    iosMirror.sendInput(serial, {
+      kind: "touch",
+      action: "down",
+      x: 200,
+      y: 780,
+      width: 400,
+      height: 800,
+    });
+    expect(mockHid.events).toHaveLength(0);
+    iosMirror.sendInput(serial, {
+      kind: "touch",
+      action: "up",
+      x: 200,
+      y: 650,
+      width: 400,
+      height: 800,
+    });
+    iosMirror.sendInput(serial, {
+      kind: "touch",
+      action: "down",
+      x: 200,
+      y: 780,
+      width: 400,
+      height: 800,
+    });
+    iosMirror.sendInput(serial, {
+      kind: "touch",
+      action: "up",
+      x: 200,
+      y: 780,
+      width: 400,
+      height: 800,
+    });
+
+    iosMirror.sendInput(serial, {
+      kind: "scroll",
+      x: 200,
+      y: 400,
+      width: 400,
+      height: 800,
+      hScroll: 0,
+      vScroll: -1,
+    });
+
+    for (const keycode of [3, 187, 24, 25, 223, 224, 4]) {
+      iosMirror.sendInput(serial, { kind: "key", action: "down", keycode, meta: 0 });
+    }
+
+    await waitFor(
+      () =>
+        mockHid.events.some((event) => event.kind === "tap" && event.x < 0.2) &&
+        mockMux.wdaCalls.some((call) => call.path === "/session/direct-hid-1/wda/unlock"),
+    );
+
+    expect(mockHid.events).toEqual([
+      { kind: "button", name: "home" },
+      { kind: "tap", x: 0.5, y: 0.975, holdMs: 30 },
+      {
+        kind: "drag",
+        startX: 0.5,
+        startY: 0.575,
+        endX: 0.5,
+        endY: 0.425,
+        steps: 6,
+        durationMs: 90,
+      },
+      { kind: "button", name: "home" },
+      { kind: "button", name: "appSwitcher" },
+      { kind: "button", name: "volumeUp" },
+      { kind: "button", name: "volumeDown" },
+      { kind: "button", name: "lock" },
+      { kind: "tap", x: 38 / 400, y: 66 / 800, holdMs: 30 },
+    ]);
+    expect(mockMux.wdaCalls.some((call) => call.path.endsWith("/actions"))).toBe(false);
+    expect(mockMux.wdaCalls.some((call) => call.path === "/wda/homescreen")).toBe(false);
+
+    sourceXml = "<App></App>";
+    iosMirror.sendInput(serial, { kind: "key", action: "down", keycode: 4, meta: 0 });
+    await waitFor(() =>
+      mockMux.wdaCalls.some(
+        (call) => call.path === "/session/direct-hid-1/wda/dragfromtoforduration",
+      ),
+    );
+
+    unsubscribe();
+    expect(mockHid.closeCount()).toBe(1);
+  } finally {
+    hidConnectSpy.mockRestore();
+    iosMirror.stopAll();
+    await mockMux.stop();
+  }
+});
+
+test("HID falls back seamlessly to WDA when unavailable or dropped mid-session and attempts one background reconnect", async () => {
+  const udid = "00008110-00123456789000H2";
+  const serial = `ios:${udid}`;
+  const sockPath = join(cacheDir, "usbmuxd-hid-fallback");
+
+  delete process.env.AGENT_PHONE_APPIUM_URL;
+  process.env.AGENT_PHONE_USBMUX_SOCKET = sockPath;
+  process.env.AGENT_PHONE_IOS_HID = "1";
+
+  const firstHid = createMockHidClient();
+  const secondHid = createMockHidClient();
+  let connectAttempt = 0;
+  const hidConnectSpy = spyOn(iosHid, "connect").mockImplementation(async () => {
+    connectAttempt += 1;
+    return connectAttempt === 1 ? firstHid.client : secondHid.client;
+  });
+
+  const mockMux = await startMockUsbmuxMirror(sockPath, udid, (call) => {
+    if (call.method === "GET" && call.path === "/status") {
+      return { sessionId: "direct-hid-fb", value: { ready: true } };
+    }
+    if (call.path === "/session/direct-hid-fb/appium/settings") {
+      return { value: {} };
+    }
+    if (call.path === "/session/direct-hid-fb/window/size") {
+      return { value: { width: 400, height: 800 } };
+    }
+    if (call.path === "/screenshot") {
+      return { value: Buffer.from(JPEG_FRAME_1).toString("base64") };
+    }
+    return { value: null };
+  });
+
+  try {
+    const events: MirrorEvent[] = [];
+    const unsubscribe = iosMirror.subscribe(serial, (event) => events.push(event));
+    await waitFor(() => events.length >= 2 && connectAttempt === 1);
+    await Bun.sleep(10);
+
+    firstHid.setOpen(false);
+    iosMirror.sendInput(serial, { kind: "key", action: "down", keycode: 3, meta: 0 });
+    await waitFor(
+      () =>
+        mockMux.wdaCalls.some((call) => call.path === "/wda/homescreen") && connectAttempt === 2,
+    );
+    await Bun.sleep(15);
+
+    iosMirror.sendInput(serial, { kind: "key", action: "down", keycode: 3, meta: 0 });
+    await waitFor(() => secondHid.events.some((event) => event.kind === "button"));
+    expect(secondHid.events).toEqual([{ kind: "button", name: "home" }]);
+
+    unsubscribe();
+    expect(secondHid.closeCount()).toBe(1);
+  } finally {
+    hidConnectSpy.mockRestore();
     iosMirror.stopAll();
     await mockMux.stop();
   }

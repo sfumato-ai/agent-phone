@@ -16,8 +16,10 @@ import { promisify } from "node:util";
 import { SaxesParser } from "saxes";
 import * as appleDevices from "./apple-devices";
 import * as env from "./env";
+import * as iosHid from "./ios-hid";
 import type {
   ActionFlags,
+  IosHidClient,
   IosKey,
   IosPorts,
   ParsedControl,
@@ -114,8 +116,14 @@ function buildParsedControl(input: RawControlFields): ParsedControl | undefined 
   };
 }
 
-export function parseWdaSourceTree(root: WdaSourceNode): ParsedControl[] {
+type ParsedSourceResult = {
+  controls: ParsedControl[];
+  applicationPoints?: { width: number; height: number };
+};
+
+function parseWdaSourceTreeDetailed(root: WdaSourceNode): ParsedSourceResult {
   const controls: ParsedControl[] = [];
+  let applicationPoints: { width: number; height: number } | undefined;
 
   const visit = (node: WdaSourceNode) => {
     const rect = node.rect;
@@ -126,6 +134,16 @@ export function parseWdaSourceTree(root: WdaSourceNode): ParsedControl[] {
       typeof rect.width === "number" &&
       typeof rect.height === "number"
     ) {
+      if (
+        !applicationPoints &&
+        (node.type === "XCUIElementTypeApplication" || node.type === "Application") &&
+        Number.isFinite(rect.width) &&
+        Number.isFinite(rect.height) &&
+        rect.width > 0 &&
+        rect.height > 0
+      ) {
+        applicationPoints = { width: rect.width, height: rect.height };
+      }
       const control = buildParsedControl({
         type: node.type,
         label: node.label,
@@ -150,12 +168,17 @@ export function parseWdaSourceTree(root: WdaSourceNode): ParsedControl[] {
   };
 
   visit(root);
-  return controls;
+  return { controls, applicationPoints };
 }
 
-export function parseWdaSourceXml(xml: string): ParsedControl[] {
-  if (!xml.trim()) return [];
+export function parseWdaSourceTree(root: WdaSourceNode): ParsedControl[] {
+  return parseWdaSourceTreeDetailed(root).controls;
+}
+
+function parseWdaSourceXmlDetailed(xml: string): ParsedSourceResult {
+  if (!xml.trim()) return { controls: [] };
   const controls: ParsedControl[] = [];
+  let applicationPoints: { width: number; height: number } | undefined;
   const parser = new SaxesParser();
   parser.on("opentag", ({ name, attributes }) => {
     const rawX = attributes.x;
@@ -163,8 +186,21 @@ export function parseWdaSourceXml(xml: string): ParsedControl[] {
     const rawWidth = attributes.width;
     const rawHeight = attributes.height;
     if (!rawX || !rawY || !rawWidth || !rawHeight) return;
+    const width = Number(rawWidth);
+    const height = Number(rawHeight);
+    const typeName = attributes.type || name;
+    if (
+      !applicationPoints &&
+      (typeName === "XCUIElementTypeApplication" || typeName === "Application") &&
+      Number.isFinite(width) &&
+      Number.isFinite(height) &&
+      width > 0 &&
+      height > 0
+    ) {
+      applicationPoints = { width, height };
+    }
     const control = buildParsedControl({
-      type: attributes.type || name,
+      type: typeName,
       label: attributes.label,
       name: attributes.name,
       rawIdentifier: attributes.rawIdentifier,
@@ -174,13 +210,17 @@ export function parseWdaSourceXml(xml: string): ParsedControl[] {
       hittable: attributes.hittable,
       x: Number(rawX),
       y: Number(rawY),
-      width: Number(rawWidth),
-      height: Number(rawHeight),
+      width,
+      height,
     });
     if (control) controls.push(control);
   });
   parser.write(xml).close();
-  return controls;
+  return { controls, applicationPoints };
+}
+
+export function parseWdaSourceXml(xml: string): ParsedControl[] {
+  return parseWdaSourceXmlDetailed(xml).controls;
 }
 
 function toUiControl(control: ParsedControl): UiControl {
@@ -483,6 +523,59 @@ async function readScreenCache(
   return undefined;
 }
 
+async function readCachedScreenPoints(
+  udid: string,
+): Promise<{ width: number; height: number } | undefined> {
+  try {
+    const parsed = JSON.parse(
+      await readFile(screenCachePath(udid), "utf8"),
+    ) as Partial<ScreenCache>;
+    if (
+      parsed &&
+      typeof parsed.width === "number" &&
+      typeof parsed.height === "number" &&
+      Number.isFinite(parsed.width) &&
+      Number.isFinite(parsed.height) &&
+      parsed.width > 0 &&
+      parsed.height > 0
+    ) {
+      return { width: parsed.width, height: parsed.height };
+    }
+  } catch {}
+  return undefined;
+}
+
+async function cacheLogicalScreenPoints(
+  udid: string,
+  sessionId: string,
+  points: { width: number; height: number },
+): Promise<void> {
+  try {
+    const existing = JSON.parse(
+      await readFile(screenCachePath(udid), "utf8"),
+    ) as Partial<ScreenCache>;
+    if (
+      existing &&
+      existing.sessionId === sessionId &&
+      existing.width === points.width &&
+      existing.height === points.height &&
+      typeof existing.pixelWidth === "number" &&
+      existing.pixelWidth > 0 &&
+      typeof existing.pixelHeight === "number" &&
+      existing.pixelHeight > 0
+    ) {
+      return;
+    }
+  } catch {}
+  await writeScreenCache(udid, {
+    sessionId,
+    width: points.width,
+    height: points.height,
+    pixelWidth: 0,
+    pixelHeight: 0,
+  });
+}
+
 async function writeScreenCache(udid: string, entry: ScreenCache): Promise<void> {
   if (
     !Number.isFinite(entry.width) ||
@@ -604,11 +697,23 @@ export async function openMjpegSocket(
 export class IPhone implements Phone {
   private session?: Promise<IosSession>;
   private appiumSession?: Promise<AppiumSession>;
+  private screenPoints?: { width: number; height: number };
 
   constructor(
     private readonly udid: string,
     private readonly physical: boolean,
   ) {}
+
+  private hidEnabled(): boolean {
+    return this.physical && env.iosHidEnabled();
+  }
+
+  private async resolveHidScreenPoints(): Promise<{ width: number; height: number } | undefined> {
+    if (this.screenPoints) return this.screenPoints;
+    const cached = await readCachedScreenPoints(this.udid);
+    if (cached) this.screenPoints = cached;
+    return cached;
+  }
 
   private async startDirect(): Promise<DirectSession> {
     let socket: Socket;
@@ -773,20 +878,24 @@ export class IPhone implements Phone {
         "/source?format=xml&excluded_attributes=visible",
       );
       const raw = reply.value;
-      let parsed: ParsedControl[];
+      let parsed: ParsedSourceResult;
       if (typeof raw === "string") {
         if (!raw.trim()) {
           session.sourceUnsupported = true;
           return undefined;
         }
-        parsed = parseWdaSourceXml(raw);
+        parsed = parseWdaSourceXmlDetailed(raw);
       } else if (raw && typeof raw === "object" && !Array.isArray(raw)) {
-        parsed = parseWdaSourceTree(raw as WdaSourceNode);
+        parsed = parseWdaSourceTreeDetailed(raw as WdaSourceNode);
       } else {
         session.sourceUnsupported = true;
         return undefined;
       }
-      return parsed.filter((control) => matchesSelector(control, selector));
+      if (parsed.applicationPoints) {
+        this.screenPoints = parsed.applicationPoints;
+        await cacheLogicalScreenPoints(this.udid, session.sessionId, parsed.applicationPoints);
+      }
+      return parsed.controls.filter((control) => matchesSelector(control, selector));
     } catch (error) {
       if (
         error instanceof WdaHttpError &&
@@ -868,6 +977,44 @@ export class IPhone implements Phone {
     return undefined;
   }
 
+  private async sendWdaKey(session: IosSession, resolved: IosKey): Promise<void> {
+    if (session.kind === "direct") {
+      if (resolved.kind === "button" && resolved.name === "home") {
+        // [NOTE] Face ID iPhones on iOS 18 reject /wda/pressButton { name: "home" }; /wda/homescreen works on all models.
+        await session.client.request("POST", "/wda/homescreen", {});
+      } else if (resolved.kind === "button") {
+        await session.client.request("POST", `${session.prefix}/wda/pressButton`, {
+          name: resolved.name,
+        });
+      } else if (resolved.kind === "lock") {
+        await session.client.request("POST", `${session.prefix}/wda/lock`, {});
+      } else {
+        await session.client.request("POST", `${session.prefix}/wda/unlock`, {});
+      }
+      return;
+    }
+    if (resolved.kind === "button") {
+      await this.mobileOn(session, "pressButton", { name: resolved.name });
+    } else if (resolved.kind === "lock") {
+      await this.mobileOn(session, "lock");
+    } else {
+      await this.mobileOn(session, "unlock");
+    }
+  }
+
+  private async runOneShotHid(action: (client: IosHidClient) => Promise<void>): Promise<boolean> {
+    let client: IosHidClient | undefined;
+    try {
+      client = await iosHid.connect(this.udid);
+      await action(client);
+      await client.flushAndClose(60);
+      return true;
+    } catch {
+      client?.close();
+      return false;
+    }
+  }
+
   private async sendPointerActions(
     startX: number,
     startY: number,
@@ -942,6 +1089,7 @@ export class IPhone implements Phone {
             )
           ).value;
         const image = await saveJpeg(file, rawBytes);
+        this.screenPoints = { width: points.width, height: points.height };
         if (!cached && dimensions) {
           await writeScreenCache(this.udid, {
             sessionId: session.sessionId,
@@ -957,6 +1105,7 @@ export class IPhone implements Phone {
         `${session.endpoint}/window/rect`,
         "GET",
       );
+      this.screenPoints = { width, height };
       const encoded = await request<string>(`${session.endpoint}/screenshot`, "GET");
       const image = await saveJpeg(file, encoded);
       return { ...image, points: { width, height } };
@@ -1023,30 +1172,38 @@ export class IPhone implements Phone {
     if (command === "key") {
       const resolved = resolveIosKey(words[0] ?? "");
       if (flags.meta !== undefined) throw new Error("unsupported_ios_key_meta");
+      if (this.hidEnabled() && resolved.kind !== "unlock") {
+        const client = await iosHid.connect(this.udid).catch(() => undefined);
+        if (client) {
+          try {
+            await beforeInput();
+          } catch (error) {
+            client.close();
+            throw error;
+          }
+          try {
+            if (resolved.kind === "lock") {
+              await client.pressLock();
+            } else if (resolved.name === "home") {
+              await client.pressHome();
+            } else if (resolved.name === "volumeUp") {
+              await client.pressVolumeUp();
+            } else {
+              await client.pressVolumeDown();
+            }
+            await client.flushAndClose(60);
+            return null;
+          } catch {
+            client.close();
+          }
+          const fallbackSession = await this.ensureSession();
+          await this.sendWdaKey(fallbackSession, resolved);
+          return null;
+        }
+      }
       const session = await this.ensureSession();
       await beforeInput();
-      if (session.kind === "direct") {
-        if (resolved.kind === "button" && resolved.name === "home") {
-          // [NOTE] Face ID iPhones on iOS 18 reject /wda/pressButton { name: "home" }; /wda/homescreen works on all models.
-          await session.client.request("POST", "/wda/homescreen", {});
-        } else if (resolved.kind === "button") {
-          await session.client.request("POST", `${session.prefix}/wda/pressButton`, {
-            name: resolved.name,
-          });
-        } else if (resolved.kind === "lock") {
-          await session.client.request("POST", `${session.prefix}/wda/lock`, {});
-        } else {
-          await session.client.request("POST", `${session.prefix}/wda/unlock`, {});
-        }
-        return null;
-      }
-      if (resolved.kind === "button") {
-        await this.mobileOn(session, "pressButton", { name: resolved.name });
-      } else if (resolved.kind === "lock") {
-        await this.mobileOn(session, "lock");
-      } else {
-        await this.mobileOn(session, "unlock");
-      }
+      await this.sendWdaKey(session, resolved);
       return null;
     }
     if (command === "push") {
@@ -1097,6 +1254,40 @@ export class IPhone implements Phone {
         throw new Error("invalid_coordinates");
       }
       const [startX, startY, endX, endY] = words.map(Number) as [number, number, number?, number?];
+      if (this.hidEnabled()) {
+        const points = await this.resolveHidScreenPoints();
+        if (points) {
+          const client = await iosHid.connect(this.udid).catch(() => undefined);
+          if (client) {
+            try {
+              await beforeInput();
+            } catch (error) {
+              client.close();
+              throw error;
+            }
+            try {
+              if (endX !== undefined && endY !== undefined) {
+                await client.drag(
+                  startX / points.width,
+                  startY / points.height,
+                  endX / points.width,
+                  endY / points.height,
+                  { steps: 12, durationMs: 250 },
+                );
+              } else {
+                await client.tap(startX / points.width, startY / points.height, 30);
+              }
+              await client.flushAndClose(60);
+              return null;
+            } catch {
+              client.close();
+            }
+            await this.ensureSession();
+            await this.sendPointerActions(startX, startY, endX, endY);
+            return null;
+          }
+        }
+      }
       await this.ensureSession();
       await beforeInput();
       await this.sendPointerActions(startX, startY, endX, endY);
@@ -1109,6 +1300,17 @@ export class IPhone implements Phone {
         if (parsed !== undefined) {
           const target = one(parsed);
           await beforeInput();
+          if (this.hidEnabled()) {
+            const points = await this.resolveHidScreenPoints();
+            if (
+              points &&
+              (await this.runOneShotHid((client) =>
+                client.tap(target.center[0] / points.width, target.center[1] / points.height, 30),
+              ))
+            ) {
+              return toUiControl(target);
+            }
+          }
           await this.sendPointerActions(target.center[0], target.center[1]);
           return toUiControl(target);
         }

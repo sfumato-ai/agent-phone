@@ -4,7 +4,15 @@ import * as devices from "./devices";
 import * as env from "./env";
 import * as ios from "./ios";
 import * as iosCapture from "./ios-capture";
-import type { IosPorts, MirrorEvent, MirrorInput, MirrorPacket, WdaResponse } from "./types";
+import * as iosHid from "./ios-hid";
+import type {
+  IosHidClient,
+  IosPorts,
+  MirrorEvent,
+  MirrorInput,
+  MirrorPacket,
+  WdaResponse,
+} from "./types";
 import * as usbmux from "./usbmux";
 import { WdaClient, WdaHttpError } from "./usbmux";
 import * as wdaRunner from "./wda-runner";
@@ -26,6 +34,12 @@ const BACK_SOURCE_TIMEOUT_MS = 1_500;
 const WDA_KEYS_FREQUENCY = 60;
 const APP_SWITCHER_DURATION_SECONDS = 0.05;
 const APP_SWITCHER_HOLD_SECONDS = 0.5;
+const HID_TAP_MIN_HOLD_MS = 25;
+const HID_TAP_HOLD_MS = 30;
+const HID_SCROLL_STEPS = 6;
+const HID_SCROLL_DURATION_MS = 90;
+const HID_BOTTOM_BAR_THRESHOLD = 0.96;
+const HID_HOME_SWIPE_MIN_DELTA = 0.08;
 const META_SHIFT_ON = 1;
 const META_ALT_ON = 2;
 const META_CTRL_ON = 4096;
@@ -58,11 +72,32 @@ type MetaPacket = Extract<MirrorPacket, { kind: "meta" }>;
 type FramePacket = Extract<MirrorPacket, { kind: "frame" }>;
 type Subscriber = (event: MirrorEvent) => void;
 
-type ActiveTouch = {
-  x: number;
-  y: number;
-  width: number;
-  height: number;
+type ActiveTouch =
+  | {
+      mode: "wda";
+      x: number;
+      y: number;
+      width: number;
+      height: number;
+    }
+  | {
+      mode: "hid";
+      startX: number;
+      startY: number;
+      lastX: number;
+      lastY: number;
+      downAt: number;
+      moved: boolean;
+    }
+  | {
+      mode: "bottom-bar";
+      startX: number;
+      startY: number;
+    };
+
+type PendingHidTouchEnd = {
+  timer: ReturnType<typeof setTimeout>;
+  flush: () => void;
 };
 
 type PendingScroll = {
@@ -107,6 +142,11 @@ type StreamingState = {
   getTransport: () => Promise<MirrorTransport>;
   deviceWidth: number;
   deviceHeight: number;
+  hidUdid?: string;
+  hid?: IosHidClient;
+  hidReconnectPromise?: Promise<void>;
+  hidReconnectAttempted: boolean;
+  pendingHidEnd?: PendingHidTouchEnd;
   touch?: ActiveTouch;
   pendingScroll?: PendingScroll;
   scrollScheduled: boolean;
@@ -371,6 +411,22 @@ function mapPoint(
   };
 }
 
+function mapNormalizedPoint(
+  inputX: number,
+  inputY: number,
+  width: number,
+  height: number,
+  deviceWidth: number,
+  deviceHeight: number,
+): { x: number; y: number } {
+  const safeWidth = width > 0 ? width : deviceWidth;
+  const safeHeight = height > 0 ? height : deviceHeight;
+  return {
+    x: clamp(inputX / safeWidth, 0, 1),
+    y: clamp(inputY / safeHeight, 0, 1),
+  };
+}
+
 function keycodeToText(keycode: number, meta: number): string | null {
   if (meta & (META_CTRL_ON | META_ALT_ON)) return null;
   const shifted = (meta & META_SHIFT_ON) !== 0;
@@ -573,6 +629,7 @@ async function sendBack(
   deviceWidth: number,
   deviceHeight: number,
   signal: AbortSignal,
+  getHid?: () => IosHidClient | undefined,
 ): Promise<void> {
   if (transport.kind === "direct") {
     try {
@@ -588,6 +645,18 @@ async function sendBack(
       if (typeof source.value === "string") {
         const backButton = findNavigationBackButton(source.value, deviceWidth);
         if (backButton) {
+          const hid = getHid?.();
+          if (hid?.isOpen) {
+            try {
+              await hid.tap(
+                clamp(backButton.x / Math.max(1, deviceWidth), 0, 1),
+                clamp(backButton.y / Math.max(1, deviceHeight), 0, 1),
+                HID_TAP_HOLD_MS,
+                signal,
+              );
+              return;
+            } catch {}
+          }
           await sendPointerActions(
             transport,
             [
@@ -705,6 +774,63 @@ function logMirrorInputError(serial: string, error: unknown): void {
   );
 }
 
+function flushPendingHidEnd(state: StreamingState): void {
+  if (!state.pendingHidEnd) return;
+  const pending = state.pendingHidEnd;
+  state.pendingHidEnd = undefined;
+  clearTimeout(pending.timer);
+  pending.flush();
+}
+
+function startHidConnection(
+  hub: IosMirrorHub,
+  state: StreamingState,
+  udid: string,
+  isReconnect: boolean,
+): void {
+  const promise = iosHid
+    .connect(udid, state.abort.signal)
+    .then((client) => {
+      if (hub.state !== state || state.abort.signal.aborted) {
+        client.close();
+        return;
+      }
+      if (state.hid && state.hid !== client) {
+        state.hid.close();
+      }
+      state.hid = client;
+      state.hidReconnectAttempted = false;
+    })
+    .catch(() => {})
+    .finally(() => {
+      if (isReconnect && state.hidReconnectPromise === promise) {
+        state.hidReconnectPromise = undefined;
+      }
+    });
+  if (isReconnect) {
+    state.hidReconnectPromise = promise;
+  }
+}
+
+function getActiveHid(hub: IosMirrorHub, state: StreamingState): IosHidClient | undefined {
+  if (state.hid?.isOpen) return state.hid;
+  if (state.hid && !state.hid.isOpen) {
+    state.hid = undefined;
+    if (
+      !state.hidReconnectPromise &&
+      !state.hidReconnectAttempted &&
+      state.hidUdid &&
+      env.iosHidEnabled() &&
+      hub.state === state &&
+      !state.abort.signal.aborted
+    ) {
+      state.hidReconnectAttempted = true;
+      startHidConnection(hub, state, state.hidUdid, true);
+    }
+  }
+  return undefined;
+}
+
 function enqueueInput(
   serial: string,
   hub: IosMirrorHub,
@@ -727,6 +853,130 @@ function enqueueInput(
       logMirrorInputError(serial, error);
     });
   return true;
+}
+
+function enqueueHidOrWda(
+  serial: string,
+  hub: IosMirrorHub,
+  hidTask: (hid: IosHidClient, signal: AbortSignal) => Promise<void>,
+  wdaTask: (transport: MirrorTransport, signal: AbortSignal) => Promise<void>,
+): boolean {
+  if (hub.state.phase !== "streaming") return false;
+  const state = hub.state;
+  state.pendingText = undefined;
+  state.textScheduled = false;
+  state.inputChain = state.inputChain
+    .then(async () => {
+      if (hub.state !== state || state.abort.signal.aborted) return;
+      const hid = getActiveHid(hub, state);
+      if (hid) {
+        try {
+          await hidTask(hid, state.abort.signal);
+          return;
+        } catch {
+          if (isClosed(hub) || state.abort.signal.aborted) return;
+          getActiveHid(hub, state);
+        }
+      }
+      const transport = await state.getTransport();
+      if (hub.state !== state || state.abort.signal.aborted) return;
+      await wdaTask(transport, state.abort.signal);
+    })
+    .catch((error) => {
+      if (isClosed(hub) || state.abort.signal.aborted) return;
+      logMirrorInputError(serial, error);
+    });
+  return true;
+}
+
+function computeScrollSegment(
+  scroll: PendingScroll,
+  deviceWidth: number,
+  deviceHeight: number,
+): { startX: number; startY: number; endX: number; endY: number } | undefined {
+  const point = mapPoint(
+    scroll.x,
+    scroll.y,
+    scroll.width,
+    scroll.height,
+    deviceWidth,
+    deviceHeight,
+  );
+  const deltaX =
+    Math.abs(scroll.hScroll) < 1e-6
+      ? 0
+      : Math.sign(scroll.hScroll) *
+        clamp(
+          Math.round(Math.abs(scroll.hScroll) * 100),
+          24,
+          Math.max(24, Math.round(deviceWidth * 0.65)),
+        );
+  const deltaY =
+    Math.abs(scroll.vScroll) < 1e-6
+      ? 0
+      : Math.sign(scroll.vScroll) *
+        clamp(
+          Math.round(Math.abs(scroll.vScroll) * 120),
+          24,
+          Math.max(24, Math.round(deviceHeight * 0.65)),
+        );
+  const maxX = Math.max(0, deviceWidth - 1);
+  const maxY = Math.max(0, deviceHeight - 1);
+  const startX = clamp(Math.round(point.x - deltaX / 2), 0, maxX);
+  const endX = clamp(Math.round(point.x + deltaX / 2), 0, maxX);
+  const startY = clamp(Math.round(point.y - deltaY / 2), 0, maxY);
+  const endY = clamp(Math.round(point.y + deltaY / 2), 0, maxY);
+  if (startX === endX && startY === endY) return undefined;
+  return { startX, startY, endX, endY };
+}
+
+async function sendWdaTouchGesture(
+  transport: MirrorTransport,
+  downPoint: { x: number; y: number },
+  upPoint: { x: number; y: number },
+  deviceWidth: number,
+  deviceHeight: number,
+  signal: AbortSignal,
+): Promise<void> {
+  const distance = Math.hypot(upPoint.x - downPoint.x, upPoint.y - downPoint.y);
+  if (distance < TAP_SLOP_PT) {
+    await sendPointerActions(
+      transport,
+      [
+        { type: "pointerMove", duration: 0, x: upPoint.x, y: upPoint.y },
+        { type: "pointerDown", button: 0 },
+        { type: "pointerUp", button: 0 },
+      ],
+      signal,
+    );
+    return;
+  }
+  if (
+    downPoint.y >= deviceHeight - 36 &&
+    downPoint.y - upPoint.y >= 60 &&
+    Math.abs(upPoint.x - downPoint.x) < downPoint.y - upPoint.y
+  ) {
+    await sendHome(transport, signal);
+    return;
+  }
+  if (
+    downPoint.x <= 24 &&
+    upPoint.x - downPoint.x >= 60 &&
+    Math.abs(upPoint.y - downPoint.y) < upPoint.x - downPoint.x
+  ) {
+    const targetX = Math.max(upPoint.x, Math.round(deviceWidth * 0.72));
+    await sendDrag(transport, 0, downPoint.y, targetX, downPoint.y, DRAG_DURATION_SECONDS, signal);
+    return;
+  }
+  await sendSwipeActions(
+    transport,
+    downPoint.x,
+    downPoint.y,
+    upPoint.x,
+    upPoint.y,
+    SWIPE_TOUCH_MOVE_MS,
+    signal,
+  );
 }
 
 function enqueueTextInput(
@@ -768,7 +1018,43 @@ export function sendInput(serial: string, input: MirrorInput): boolean {
   switch (input.kind) {
     case "touch": {
       if (input.action === "down") {
+        flushPendingHidEnd(state);
+        const hid = getActiveHid(hub, state);
+        if (hid) {
+          const point = mapNormalizedPoint(
+            input.x,
+            input.y,
+            input.width,
+            input.height,
+            state.deviceWidth,
+            state.deviceHeight,
+          );
+          if (point.y >= HID_BOTTOM_BAR_THRESHOLD) {
+            state.touch = {
+              mode: "bottom-bar",
+              startX: point.x,
+              startY: point.y,
+            };
+            return true;
+          }
+          try {
+            hid.sendDigitizer(point.x, point.y, "start");
+            state.touch = {
+              mode: "hid",
+              startX: point.x,
+              startY: point.y,
+              lastX: point.x,
+              lastY: point.y,
+              downAt: performance.now(),
+              moved: false,
+            };
+            return true;
+          } catch {
+            getActiveHid(hub, state);
+          }
+        }
         state.touch = {
+          mode: "wda",
           x: input.x,
           y: input.y,
           width: input.width,
@@ -777,22 +1063,163 @@ export function sendInput(serial: string, input: MirrorInput): boolean {
         return true;
       }
       if (input.action === "move") {
+        if (state.touch?.mode === "hid") {
+          const hid = getActiveHid(hub, state);
+          if (hid) {
+            const point = mapNormalizedPoint(
+              input.x,
+              input.y,
+              input.width,
+              input.height,
+              state.deviceWidth,
+              state.deviceHeight,
+            );
+            try {
+              hid.sendDigitizer(point.x, point.y, "move");
+              state.touch.lastX = point.x;
+              state.touch.lastY = point.y;
+              state.touch.moved = true;
+            } catch {
+              getActiveHid(hub, state);
+            }
+          }
+        }
         return true;
       }
-      if (input.action === "cancel") {
-        state.touch = undefined;
-        return true;
-      }
+
       const down = state.touch;
       state.touch = undefined;
       if (!down) return true;
-      const up: ActiveTouch = {
+
+      if (down.mode === "bottom-bar") {
+        if (input.action === "cancel") return true;
+        const upPoint = mapNormalizedPoint(
+          input.x,
+          input.y,
+          input.width,
+          input.height,
+          state.deviceWidth,
+          state.deviceHeight,
+        );
+        const verticalDelta = down.startY - upPoint.y;
+        const isHomeSwipe =
+          verticalDelta >= HID_HOME_SWIPE_MIN_DELTA &&
+          Math.abs(upPoint.x - down.startX) < verticalDelta;
+        return enqueueHidOrWda(
+          serial,
+          hub,
+          async (hid, signal) => {
+            if (isHomeSwipe) {
+              await hid.pressHome(signal);
+            } else {
+              await hid.tap(upPoint.x, upPoint.y, HID_TAP_HOLD_MS, signal);
+            }
+          },
+          async (transport, signal) => {
+            if (isHomeSwipe) {
+              await sendHome(transport, signal);
+              return;
+            }
+            const mapped = mapPoint(
+              input.x,
+              input.y,
+              input.width,
+              input.height,
+              state.deviceWidth,
+              state.deviceHeight,
+            );
+            await sendPointerActions(
+              transport,
+              [
+                { type: "pointerMove", duration: 0, x: mapped.x, y: mapped.y },
+                { type: "pointerDown", button: 0 },
+                { type: "pointerUp", button: 0 },
+              ],
+              signal,
+            );
+          },
+        );
+      }
+
+      if (down.mode === "hid") {
+        const endPoint =
+          input.action === "cancel"
+            ? { x: down.lastX, y: down.lastY }
+            : mapNormalizedPoint(
+                input.x,
+                input.y,
+                input.width,
+                input.height,
+                state.deviceWidth,
+                state.deviceHeight,
+              );
+        const hid = getActiveHid(hub, state);
+        if (hid) {
+          if (input.action === "up" && !down.moved) {
+            const remainingMs = Math.ceil(HID_TAP_MIN_HOLD_MS - (performance.now() - down.downAt));
+            if (remainingMs > 0) {
+              // [NOTE] UIKit can ignore synthetic taps shorter than ~25ms; hold END briefly when no movement occurred.
+              const sendEnd = () => {
+                state.pendingHidEnd = undefined;
+                if (hub.state !== state || state.abort.signal.aborted || !hid.isOpen) return;
+                try {
+                  hid.sendDigitizer(endPoint.x, endPoint.y, "end");
+                } catch {
+                  getActiveHid(hub, state);
+                }
+              };
+              const timer = setTimeout(sendEnd, remainingMs);
+              state.pendingHidEnd = { timer, flush: sendEnd };
+              return true;
+            }
+          }
+          try {
+            hid.sendDigitizer(endPoint.x, endPoint.y, "end");
+            return true;
+          } catch {
+            getActiveHid(hub, state);
+          }
+        }
+        if (input.action === "cancel") return true;
+        return enqueueInput(serial, hub, async (transport, signal) => {
+          const downPoint = {
+            x: clamp(
+              Math.round(down.startX * state.deviceWidth),
+              0,
+              Math.max(0, state.deviceWidth - 1),
+            ),
+            y: clamp(
+              Math.round(down.startY * state.deviceHeight),
+              0,
+              Math.max(0, state.deviceHeight - 1),
+            ),
+          };
+          const upPoint = mapPoint(
+            input.x,
+            input.y,
+            input.width,
+            input.height,
+            state.deviceWidth,
+            state.deviceHeight,
+          );
+          await sendWdaTouchGesture(
+            transport,
+            downPoint,
+            upPoint,
+            state.deviceWidth,
+            state.deviceHeight,
+            signal,
+          );
+        });
+      }
+
+      if (input.action === "cancel") return true;
+      const up = {
         x: input.x,
         y: input.y,
         width: input.width,
         height: input.height,
       };
-
       return enqueueInput(serial, hub, async (transport, signal) => {
         const downPoint = mapPoint(
           down.x,
@@ -810,51 +1237,12 @@ export function sendInput(serial: string, input: MirrorInput): boolean {
           state.deviceWidth,
           state.deviceHeight,
         );
-        const distance = Math.hypot(upPoint.x - downPoint.x, upPoint.y - downPoint.y);
-        if (distance < TAP_SLOP_PT) {
-          await sendPointerActions(
-            transport,
-            [
-              { type: "pointerMove", duration: 0, x: upPoint.x, y: upPoint.y },
-              { type: "pointerDown", button: 0 },
-              { type: "pointerUp", button: 0 },
-            ],
-            signal,
-          );
-          return;
-        }
-        if (
-          downPoint.y >= state.deviceHeight - 36 &&
-          downPoint.y - upPoint.y >= 60 &&
-          Math.abs(upPoint.x - downPoint.x) < downPoint.y - upPoint.y
-        ) {
-          await sendHome(transport, signal);
-          return;
-        }
-        if (
-          downPoint.x <= 24 &&
-          upPoint.x - downPoint.x >= 60 &&
-          Math.abs(upPoint.y - downPoint.y) < upPoint.x - downPoint.x
-        ) {
-          const targetX = Math.max(upPoint.x, Math.round(state.deviceWidth * 0.72));
-          await sendDrag(
-            transport,
-            0,
-            downPoint.y,
-            targetX,
-            downPoint.y,
-            DRAG_DURATION_SECONDS,
-            signal,
-          );
-          return;
-        }
-        await sendSwipeActions(
+        await sendWdaTouchGesture(
           transport,
-          downPoint.x,
-          downPoint.y,
-          upPoint.x,
-          upPoint.y,
-          SWIPE_TOUCH_MOVE_MS,
+          downPoint,
+          upPoint,
+          state.deviceWidth,
+          state.deviceHeight,
           signal,
         );
       });
@@ -880,64 +1268,93 @@ export function sendInput(serial: string, input: MirrorInput): boolean {
       }
       if (state.scrollScheduled) return true;
       state.scrollScheduled = true;
-      return enqueueInput(serial, hub, async (transport, signal) => {
-        const scroll = state.pendingScroll;
-        state.pendingScroll = undefined;
-        state.scrollScheduled = false;
-        if (!scroll) return;
+      state.pendingText = undefined;
+      state.textScheduled = false;
+      state.inputChain = state.inputChain
+        .then(async () => {
+          if (hub.state !== state || state.abort.signal.aborted) return;
+          const scroll = state.pendingScroll;
+          state.pendingScroll = undefined;
+          state.scrollScheduled = false;
+          if (!scroll) return;
+          const segment = computeScrollSegment(scroll, state.deviceWidth, state.deviceHeight);
+          if (!segment) return;
 
-        const point = mapPoint(
-          scroll.x,
-          scroll.y,
-          scroll.width,
-          scroll.height,
-          state.deviceWidth,
-          state.deviceHeight,
-        );
-        const deltaX =
-          Math.abs(scroll.hScroll) < 1e-6
-            ? 0
-            : Math.sign(scroll.hScroll) *
-              clamp(
-                Math.round(Math.abs(scroll.hScroll) * 100),
-                24,
-                Math.max(24, Math.round(state.deviceWidth * 0.65)),
+          const hid = getActiveHid(hub, state);
+          if (hid) {
+            try {
+              const safeWidth = Math.max(1, state.deviceWidth);
+              const safeHeight = Math.max(1, state.deviceHeight);
+              await hid.drag(
+                clamp(segment.startX / safeWidth, 0, 1),
+                clamp(segment.startY / safeHeight, 0, 1),
+                clamp(segment.endX / safeWidth, 0, 1),
+                clamp(segment.endY / safeHeight, 0, 1),
+                {
+                  steps: HID_SCROLL_STEPS,
+                  durationMs: HID_SCROLL_DURATION_MS,
+                  signal: state.abort.signal,
+                },
               );
-        const deltaY =
-          Math.abs(scroll.vScroll) < 1e-6
-            ? 0
-            : Math.sign(scroll.vScroll) *
-              clamp(
-                Math.round(Math.abs(scroll.vScroll) * 120),
-                24,
-                Math.max(24, Math.round(state.deviceHeight * 0.65)),
-              );
-        const maxX = Math.max(0, state.deviceWidth - 1);
-        const maxY = Math.max(0, state.deviceHeight - 1);
-        const startX = clamp(Math.round(point.x - deltaX / 2), 0, maxX);
-        const endX = clamp(Math.round(point.x + deltaX / 2), 0, maxX);
-        const startY = clamp(Math.round(point.y - deltaY / 2), 0, maxY);
-        const endY = clamp(Math.round(point.y + deltaY / 2), 0, maxY);
-        if (startX === endX && startY === endY) return;
-        await sendSwipeActions(transport, startX, startY, endX, endY, SWIPE_SCROLL_MOVE_MS, signal);
-      });
+              return;
+            } catch {
+              if (isClosed(hub) || state.abort.signal.aborted) return;
+              getActiveHid(hub, state);
+            }
+          }
+          const transport = await state.getTransport();
+          if (hub.state !== state || state.abort.signal.aborted) return;
+          await sendSwipeActions(
+            transport,
+            segment.startX,
+            segment.startY,
+            segment.endX,
+            segment.endY,
+            SWIPE_SCROLL_MOVE_MS,
+            state.abort.signal,
+          );
+        })
+        .catch((error) => {
+          if (isClosed(hub) || state.abort.signal.aborted) return;
+          logMirrorInputError(serial, error);
+        });
+      return true;
     }
     case "key": {
       if (input.action !== "down") return true;
       if (input.keycode === 4) {
         return enqueueInput(serial, hub, (transport, signal) =>
-          sendBack(transport, state.deviceWidth, state.deviceHeight, signal),
+          sendBack(transport, state.deviceWidth, state.deviceHeight, signal, () =>
+            getActiveHid(hub, state),
+          ),
         );
       }
       if (input.keycode === 187) {
-        return enqueueInput(serial, hub, (transport, signal) =>
-          sendAppSwitcher(transport, state.deviceWidth, state.deviceHeight, signal),
+        return enqueueHidOrWda(
+          serial,
+          hub,
+          (hid, signal) => hid.pressAppSwitcher(signal),
+          (transport, signal) =>
+            sendAppSwitcher(transport, state.deviceWidth, state.deviceHeight, signal),
         );
       }
       const hardwareAction = hardwareActionForKeycode(input.keycode);
       if (hardwareAction) {
-        return enqueueInput(serial, hub, (transport, signal) =>
-          sendHardwareAction(transport, hardwareAction, signal),
+        if (hardwareAction.kind === "unlock") {
+          return enqueueInput(serial, hub, (transport, signal) =>
+            sendHardwareAction(transport, hardwareAction, signal),
+          );
+        }
+        return enqueueHidOrWda(
+          serial,
+          hub,
+          (hid, signal) => {
+            if (hardwareAction.kind === "lock") return hid.pressLock(signal);
+            if (hardwareAction.name === "home") return hid.pressHome(signal);
+            if (hardwareAction.name === "volumeUp") return hid.pressVolumeUp(signal);
+            return hid.pressVolumeDown(signal);
+          },
+          (transport, signal) => sendHardwareAction(transport, hardwareAction, signal),
         );
       }
       const text = keycodeToText(input.keycode, input.meta);
@@ -1030,6 +1447,16 @@ function closeHub(serial: string, hub: IosMirrorHub): void {
   hub.state = { phase: "closed" };
   if (previousState.phase === "starting" || previousState.phase === "streaming") {
     previousState.abort.abort();
+  }
+  if (previousState.phase === "streaming") {
+    if (previousState.pendingHidEnd) {
+      clearTimeout(previousState.pendingHidEnd.timer);
+      previousState.pendingHidEnd = undefined;
+    }
+    if (previousState.hid) {
+      previousState.hid.close();
+      previousState.hid = undefined;
+    }
   }
   if (hub.directClient) {
     hub.directClient.close();
@@ -1547,12 +1974,17 @@ async function runHub(serial: string, hub: IosMirrorHub): Promise<void> {
               },
               deviceWidth: estimatedWidth,
               deviceHeight: estimatedHeight,
+              hidUdid: physical && env.iosHidEnabled() ? target.udid : undefined,
+              hidReconnectAttempted: false,
               scrollScheduled: false,
               textScheduled: false,
               inputChain: Promise.resolve(),
             };
             streamingState = nextState;
             hub.state = nextState;
+            if (nextState.hidUdid) {
+              startHidConnection(hub, nextState, nextState.hidUdid, false);
+            }
 
             const meta: MetaPacket = {
               kind: "meta",
@@ -1622,11 +2054,16 @@ async function runHub(serial: string, hub: IosMirrorHub): Promise<void> {
         getTransport: () => Promise.resolve(control.transport),
         deviceWidth: control.deviceWidth,
         deviceHeight: control.deviceHeight,
+        hidUdid: physical && env.iosHidEnabled() ? target.udid : undefined,
+        hidReconnectAttempted: false,
         scrollScheduled: false,
         textScheduled: false,
         inputChain: Promise.resolve(),
       };
       hub.state = streamingState;
+      if (streamingState.hidUdid) {
+        startHidConnection(hub, streamingState, streamingState.hidUdid, false);
+      }
     } else {
       streamingState.deviceWidth = control.deviceWidth;
       streamingState.deviceHeight = control.deviceHeight;
