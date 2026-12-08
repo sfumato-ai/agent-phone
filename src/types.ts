@@ -1,12 +1,23 @@
+export type Platform = "android" | "ios";
+
+export type DeviceKind = "usb" | "emulator" | "simulator";
+
+export type DeviceTarget =
+  | { platform: "ios"; kind: "simulator" | "usb"; udid: string; serial: string }
+  | { platform: "android"; serial: string };
+
 export type Device = {
   serial: string;
   state: string;
   model: string;
+  platform?: Platform;
+  kind?: DeviceKind;
 };
 
 export type DeviceInfo = Device & {
   name?: string;
   android?: string;
+  osVersion?: string;
   battery?: number | null;
   tempC?: number | null;
   problem?: string | null;
@@ -42,6 +53,17 @@ export type ActionFlags = {
   scan?: boolean;
 };
 
+export interface Phone {
+  drive(
+    command: string,
+    words: string[],
+    selector: Selector | undefined,
+    beforeInput: () => Promise<void>,
+    flags?: ActionFlags,
+  ): Promise<unknown>;
+  close(): Promise<void>;
+}
+
 export type MirrorInput =
   | {
       kind: "touch";
@@ -73,7 +95,7 @@ export type MirrorInput =
 export type MirrorPacket =
   | {
       kind: "meta";
-      codec: "h264";
+      codec: "h264" | "jpeg";
       width: number;
       height: number;
       deviceWidth: number;

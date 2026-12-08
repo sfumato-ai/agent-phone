@@ -1,0 +1,480 @@
+import { execFile } from "node:child_process";
+import { createHash } from "node:crypto";
+import {
+  mkdir,
+  mkdtemp,
+  readFile,
+  readlink,
+  rename,
+  rm,
+  symlink,
+  writeFile,
+} from "node:fs/promises";
+import { homedir } from "node:os";
+import { dirname, join, resolve } from "node:path";
+import { promisify } from "node:util";
+import { appleDeveloperDirectory } from "./apple-devices";
+import * as env from "./env";
+import type { ActionFlags, Phone, Selector } from "./types";
+
+const exec = promisify(execFile);
+
+const elementId = "element-6066-11e4-a52e-4f735466cecf";
+const bundleIdPattern = /^[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)+$/;
+const editTypes = new Set([
+  "XCUIElementTypeTextField",
+  "XCUIElementTypeSecureTextField",
+  "XCUIElementTypeTextView",
+  "XCUIElementTypeSearchField",
+]);
+
+type Element = {
+  [elementId]: string;
+  type: string;
+  label?: string;
+  "attribute/name"?: string;
+  "attribute/value"?: string;
+  "attribute/hittable"?: boolean;
+  enabled: boolean;
+  rect: { x: number; y: number; width: number; height: number };
+};
+
+export type IosKey =
+  | { kind: "button"; name: "home" | "volumeUp" | "volumeDown" }
+  | { kind: "lock" }
+  | { kind: "unlock" };
+
+export function resolveIosKey(key: string): IosKey {
+  const raw = key.trim().toUpperCase();
+  const normalized = raw.startsWith("KEYCODE_") ? raw.slice("KEYCODE_".length) : raw;
+  switch (normalized) {
+    case "HOME":
+      return { kind: "button", name: "home" };
+    case "VOLUME_UP":
+      return { kind: "button", name: "volumeUp" };
+    case "VOLUME_DOWN":
+      return { kind: "button", name: "volumeDown" };
+    case "SLEEP":
+    case "LOCK":
+      return { kind: "lock" };
+    case "WAKEUP":
+    case "WAKE":
+    case "UNLOCK":
+      return { kind: "unlock" };
+    default:
+      throw new Error(`unsupported_ios_key: ${key}`);
+  }
+}
+
+export function validateIosRemotePath(path: string): void {
+  if (!path || path.length > 1024) {
+    throw new Error("invalid_remote_path");
+  }
+  for (let i = 0; i < path.length; i++) {
+    const code = path.charCodeAt(i);
+    if (code <= 0x1f || code === 0x7f) throw new Error("invalid_remote_path");
+  }
+  let inner: string;
+  if (path.startsWith("/")) {
+    inner = path;
+  } else if (path.startsWith("@")) {
+    const colon = path.indexOf(":");
+    if (colon <= 1) throw new Error("invalid_remote_path");
+    const bundleId = path.slice(1, colon);
+    inner = path.slice(colon + 1);
+    if (!bundleIdPattern.test(bundleId) || !inner) {
+      throw new Error("invalid_remote_path");
+    }
+  } else {
+    throw new Error("invalid_remote_path");
+  }
+  if (inner.split(/[\\/]/).includes("..")) {
+    throw new Error("invalid_remote_path");
+  }
+}
+
+export async function allocateIosPorts(udid: string): Promise<{
+  wdaLocalPort: number;
+  mjpegServerPort: number;
+  derivedDataPath: string;
+}> {
+  // WDA can outlive the client. Keep its port stable and atomically claim collisions across iPhones.
+  const hash = createHash("sha256").update(udid).digest("hex");
+  const root = join(process.env.XDG_CACHE_HOME || join(homedir(), ".cache"), "agent-phone", "ios");
+  const slots = join(root, "ports");
+  await mkdir(slots, { recursive: true });
+  for (let attempts = 0; attempts < 8192; attempts++) {
+    const slot = (Number.parseInt(hash.slice(0, 6), 16) + attempts) % 8192;
+    const wdaLocalPort = 20000 + slot * 2;
+    const marker = join(slots, String(wdaLocalPort));
+    try {
+      await symlink(hash, marker);
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
+      if ((await readlink(marker)) !== hash) continue;
+    }
+    return {
+      wdaLocalPort,
+      mjpegServerPort: wdaLocalPort + 1,
+      derivedDataPath: join(root, "build", hash),
+    };
+  }
+  throw new Error("No available iPhone port slot.");
+}
+
+export async function buildIosCapabilities(udid: string, physical: boolean) {
+  const { wdaLocalPort, mjpegServerPort, derivedDataPath } = await allocateIosPorts(udid);
+  const signing = physical ? env.iosSigningConfig() : {};
+  return {
+    platformName: "iOS",
+    "appium:automationName": "XCUITest",
+    "appium:udid": udid,
+    "appium:wdaLocalPort": wdaLocalPort,
+    "appium:mjpegServerPort": mjpegServerPort,
+    ...(physical && { "appium:wdaRemotePort": 8100 }),
+    ...(signing.xcodeOrgId && { "appium:xcodeOrgId": signing.xcodeOrgId }),
+    ...(signing.xcodeSigningId && { "appium:xcodeSigningId": signing.xcodeSigningId }),
+    ...(signing.updatedWDABundleId && { "appium:updatedWDABundleId": signing.updatedWDABundleId }),
+    "appium:derivedDataPath": derivedDataPath,
+    "appium:noReset": true,
+    "appium:autoLaunch": false,
+    "appium:shouldTerminateApp": false,
+    "appium:screenshotQuality": 1,
+    "appium:shouldUseCompactResponses": false,
+    "appium:elementResponseAttributes":
+      "type,rect,enabled,label,attribute/name,attribute/value,attribute/hittable",
+  };
+}
+
+class AppiumError extends Error {
+  constructor(
+    readonly code: string,
+    message: string,
+  ) {
+    super(message);
+  }
+}
+
+async function request<T>(
+  url: string,
+  method: string,
+  body?: unknown,
+  timeout = 60_000,
+): Promise<T> {
+  const response = await fetch(url, {
+    method,
+    body: body === undefined ? undefined : JSON.stringify(body),
+    headers: { "Content-Type": "application/json" },
+    redirect: "error",
+    keepalive: false,
+    signal: AbortSignal.timeout(timeout),
+  }).catch(() => {
+    throw new Error(
+      "No response from local Appium. Check the server and device before repeating an input.",
+    );
+  });
+  const reply = (await response.json()) as { value: T };
+  if (!response.ok) {
+    const failure = reply.value as { error?: string; message?: string } | null;
+    throw new AppiumError(
+      failure?.error || "appium_error",
+      failure?.message?.split("\n")[0] || `Appium HTTP ${response.status}`,
+    );
+  }
+  return reply.value;
+}
+
+function row(e: Element, focused?: string) {
+  if (!e[elementId] || !e.rect) {
+    throw new Error("Appium did not return native element attributes.");
+  }
+  const value = e["attribute/value"] ?? "";
+  const label = e.label ?? "";
+  const text = editTypes.has(e.type) ? value || label : label || value;
+  return {
+    text,
+    desc: label !== text ? label : "",
+    id: e["attribute/name"] ?? "",
+    center: [Math.floor(e.rect.x + e.rect.width / 2), Math.floor(e.rect.y + e.rect.height / 2)],
+    clickable: e.enabled === true && e["attribute/hittable"] === true,
+    focused: e[elementId] === focused,
+  };
+}
+
+function one(found: Element[]): Element {
+  const first = found[0];
+  if (found.length !== 1 || !first) {
+    throw Object.assign(new Error(found.length ? "ambiguous" : "not_found"), {
+      matches: found.length,
+    });
+  }
+  return first;
+}
+
+async function saveJpeg(file: string, encoded: string) {
+  let bytes: Uint8Array = Buffer.from(encoded, "base64");
+  const path = resolve(file);
+  const folder = await mkdtemp(join(dirname(path), ".agent-phone-shot-"));
+  try {
+    const image = join(folder, "shot.jpg");
+    if (Buffer.from(bytes.subarray(0, 8)).toString("hex") === "89504e470d0a1a0a") {
+      // CoreSimulator can fall back to PNG even with WDA screenshotQuality set to JPEG.
+      const png = join(folder, "source.png");
+      await writeFile(png, bytes);
+      const result = Bun.spawn(
+        ["/usr/bin/sips", "-s", "format", "jpeg", "-s", "formatOptions", "90", png, "--out", image],
+        { stdout: "ignore", stderr: "ignore" },
+      );
+      if ((await result.exited) !== 0) {
+        throw new Error("macOS could not convert the screenshot to JPEG.");
+      }
+      bytes = await readFile(image);
+    } else {
+      await writeFile(image, bytes);
+    }
+    if (bytes[0] !== 0xff || bytes[1] !== 0xd8 || bytes.at(-2) !== 0xff || bytes.at(-1) !== 0xd9) {
+      throw new Error("iPhone returned an invalid screenshot.");
+    }
+    await rename(image, path);
+    return { path, bytes: bytes.length };
+  } finally {
+    await rm(folder, { recursive: true, force: true });
+  }
+}
+
+async function writeAtomic(file: string, bytes: Uint8Array): Promise<string> {
+  const path = resolve(file);
+  const folder = await mkdtemp(join(dirname(path), ".agent-phone-pull-"));
+  try {
+    const staged = join(folder, "payload");
+    await writeFile(staged, bytes);
+    await rename(staged, path);
+    return path;
+  } finally {
+    await rm(folder, { recursive: true, force: true });
+  }
+}
+
+export class IPhone implements Phone {
+  private session?: Promise<string>;
+
+  constructor(
+    private readonly udid: string,
+    private readonly physical: boolean,
+  ) {}
+
+  private async start(): Promise<string> {
+    const base = env.appiumUrl();
+    const alwaysMatch = await buildIosCapabilities(this.udid, this.physical);
+    const session = await request<{ sessionId: string }>(
+      `${base}/session`,
+      "POST",
+      { capabilities: { alwaysMatch } },
+      300_000,
+    );
+    if (!session?.sessionId) throw new Error("Appium returned no session ID.");
+    return `${base}/session/${encodeURIComponent(session.sessionId)}`;
+  }
+
+  async close(): Promise<void> {
+    if (!this.session) return;
+    const endpoint = await this.session.catch(() => undefined);
+    this.session = undefined;
+    if (endpoint) await request(endpoint, "DELETE");
+  }
+
+  private ensureSession(): Promise<string> {
+    if (!this.session) this.session = this.start();
+    return this.session;
+  }
+
+  private async call<T>(path: string, body?: unknown): Promise<T> {
+    const session = await this.ensureSession();
+    return request<T>(`${session}${path}`, body === undefined ? "GET" : "POST", body);
+  }
+
+  private mobile<T>(name: string, args?: object) {
+    return this.call<T>("/execute/sync", { script: `mobile: ${name}`, args: args ? [args] : [] });
+  }
+
+  private async active(): Promise<Element | undefined> {
+    try {
+      return await this.call<Element>("/element/active");
+    } catch (error) {
+      if (error instanceof AppiumError && error.code === "no such element") return undefined;
+      throw error;
+    }
+  }
+
+  private async controls(on?: Selector) {
+    const quoted = (value: string) => `"${value.replaceAll("\\", "\\\\").replaceAll('"', '\\"')}"`;
+    const terms = ["visible == 1"];
+    if (on?.id !== undefined) terms.push(`name == ${quoted(on.id)}`);
+    if (on?.text !== undefined) {
+      const value = quoted(on.text);
+      terms.push(`(label == ${value} OR value == ${value})`);
+    }
+    const found = await this.call<Element[]>("/elements", {
+      using: "-ios predicate string",
+      value: terms.join(" AND "),
+    });
+    return found.filter((e) => {
+      const control = row(e);
+      return (
+        e.rect.width > 0 &&
+        e.rect.height > 0 &&
+        (on?.id === undefined || control.id === on.id) &&
+        (on?.text === undefined || control.text === on.text || e.label === on.text)
+      );
+    });
+  }
+
+  async drive(
+    command: string,
+    words: string[],
+    selector: Selector | undefined,
+    beforeInput: () => Promise<void>,
+    flags: ActionFlags = {},
+  ): Promise<unknown> {
+    if (command === "state") {
+      const info = await this.mobile<{ bundleId: string }>("activeAppInfo");
+      const keyboard = await this.mobile<boolean>("isKeyboardShown");
+      const locked = await this.mobile<boolean>("isLocked");
+      return { screenOn: null, locked, app: info.bundleId, keyboard };
+    }
+    if (command === "screenshot") {
+      const file = words[0];
+      if (!file) throw new Error("invalid_remote_path");
+      const { width, height } = await this.call<{ width: number; height: number }>("/window/rect");
+      const image = await saveJpeg(file, await this.call<string>("/screenshot"));
+      return { ...image, points: { width, height } };
+    }
+    if (command === "wait") {
+      const start = performance.now();
+      while (!(await this.controls(selector)).length) {
+        const left = 10_000 - (performance.now() - start);
+        if (left <= 0) throw new Error("not_reached");
+        await Bun.sleep(Math.min(200, left));
+      }
+      return { ms: Math.round(performance.now() - start) };
+    }
+    if (command === "ui" || command === "find") {
+      const found = await this.controls(selector);
+      const focused = (await this.active())?.[elementId];
+      if (command === "find") return row(one(found), focused);
+      return {
+        elements: found
+          .map((e) => row(e, focused))
+          .filter((e) => e.text || e.desc || e.id || e.clickable),
+      };
+    }
+    if (command === "open") {
+      const bundleId = words[0] ?? "";
+      if (!bundleIdPattern.test(bundleId)) throw new Error("invalid_bundle_id");
+      await this.ensureSession();
+      await beforeInput();
+      if (flags.fresh) {
+        await this.mobile("terminateApp", { bundleId }).catch(() => {});
+      }
+      await this.mobile("launchApp", { bundleId });
+      return null;
+    }
+    if (command === "key") {
+      const resolved = resolveIosKey(words[0] ?? "");
+      if (flags.meta !== undefined) throw new Error("unsupported_ios_key_meta");
+      await this.ensureSession();
+      await beforeInput();
+      if (resolved.kind === "button") {
+        await this.mobile("pressButton", { name: resolved.name });
+      } else if (resolved.kind === "lock") {
+        await this.mobile("lock");
+      } else {
+        await this.mobile("unlock");
+      }
+      return null;
+    }
+    if (command === "push") {
+      const localPath = resolve(words[0] ?? "");
+      const remotePath = words[1] ?? "";
+      validateIosRemotePath(remotePath);
+      const file = Bun.file(localPath);
+      if (!(await file.exists())) throw new Error("local_file_not_found");
+      const data = await file.bytes();
+      if (flags.scan && !this.physical) {
+        const devDir = await appleDeveloperDirectory();
+        await beforeInput();
+        await exec("xcrun", ["simctl", "addmedia", this.udid, localPath], {
+          env: devDir ? { ...process.env, DEVELOPER_DIR: devDir } : process.env,
+          timeout: 60_000,
+        });
+      } else {
+        await this.ensureSession();
+        await beforeInput();
+        await this.mobile("pushFile", {
+          remotePath,
+          payload: Buffer.from(data).toString("base64"),
+        });
+      }
+      return {
+        path: localPath,
+        remote: remotePath,
+        bytes: data.length,
+        scanned: Boolean(flags.scan),
+      };
+    }
+    if (command === "pull") {
+      const remotePath = words[0] ?? "";
+      const localPath = resolve(words[1] ?? "");
+      validateIosRemotePath(remotePath);
+      await this.ensureSession();
+      await beforeInput();
+      const encoded = await this.mobile<string>("pullFile", { remotePath });
+      const data = Buffer.from(encoded, "base64");
+      const path = await writeAtomic(localPath, data);
+      return { remote: remotePath, path, bytes: data.length };
+    }
+    if (command === "swipe" || (command === "tap" && !selector)) {
+      if (words.length !== (command === "swipe" ? 4 : 2) || words.some((w) => !/^\d+$/.test(w))) {
+        throw new Error("invalid_coordinates");
+      }
+      const [x, y, x2, y2] = words.map(Number);
+      const actions = [
+        { type: "pointerMove", duration: 0, x, y },
+        { type: "pointerDown", button: 0 },
+        ...(command === "swipe" ? [{ type: "pointerMove", duration: 300, x: x2, y: y2 }] : []),
+        { type: "pointerUp", button: 0 },
+      ];
+      await this.ensureSession();
+      await beforeInput();
+      await this.call("/actions", {
+        actions: [{ type: "pointer", id: "finger", parameters: { pointerType: "touch" }, actions }],
+      });
+      return null;
+    }
+    if (command === "tap") {
+      const target = one(await this.controls(selector));
+      const focused = (await this.active())?.[elementId];
+      await beforeInput();
+      await this.call(`/element/${encodeURIComponent(target[elementId])}/click`, {});
+      return row(target, focused);
+    }
+    if (command === "set-text") {
+      const active = await this.active();
+      const field = selector ? one(await this.controls(selector)) : one(active ? [active] : []);
+      if (!editTypes.has(field.type)) throw new Error("not_editable");
+      const id = field[elementId];
+      const path = `/element/${encodeURIComponent(id)}`;
+      if (active?.[elementId] !== id) {
+        await beforeInput();
+        await this.call(`${path}/click`, {});
+      }
+      for (const action of words[0] ? ["clear", "value"] : ["clear"]) {
+        if ((await this.active())?.[elementId] !== id) throw new Error("target_moved");
+        await beforeInput();
+        await this.call(`${path}/${action}`, action === "clear" ? {} : { text: words[0] });
+      }
+      return null;
+    }
+    throw new Error("unknown command");
+  }
+}

@@ -54,3 +54,38 @@ export function redisUrl(): string {
 export function localLeaseDir(): string {
   return process.env.AGENT_PHONE_LOCAL_STATE ?? join(homedir(), ".agent-phone", "local-leases");
 }
+
+export function appiumUrl(): string {
+  let url: URL;
+  try {
+    url = new URL(process.env.AGENT_PHONE_APPIUM_URL?.trim() || "http://127.0.0.1:4723");
+  } catch {
+    throw new Error("AGENT_PHONE_APPIUM_URL must be a loopback HTTP address.");
+  }
+  if (
+    url.protocol !== "http:" ||
+    !["localhost", "127.0.0.1", "[::1]"].includes(url.hostname) ||
+    url.username ||
+    url.password ||
+    url.search ||
+    url.hash
+  ) {
+    throw new Error("AGENT_PHONE_APPIUM_URL must be a loopback HTTP address.");
+  }
+  return url.href.replace(/\/+$/, "");
+}
+
+export function iosSigningConfig(): {
+  xcodeOrgId?: string;
+  xcodeSigningId?: string;
+  updatedWDABundleId?: string;
+} {
+  const xcodeOrgId = process.env.AGENT_PHONE_IOS_TEAM_ID?.trim();
+  const xcodeSigningId = process.env.AGENT_PHONE_IOS_SIGNING_ID?.trim();
+  const updatedWDABundleId = process.env.AGENT_PHONE_IOS_WDA_BUNDLE_ID?.trim();
+  return {
+    ...(xcodeOrgId ? { xcodeOrgId } : {}),
+    ...(xcodeSigningId ? { xcodeSigningId } : {}),
+    ...(updatedWDABundleId ? { updatedWDABundleId } : {}),
+  };
+}
