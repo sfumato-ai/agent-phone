@@ -435,7 +435,7 @@ test("non-Xcode hosts discover attached USB iPhones via usbmuxd and return [] wh
           const xml = [
             '<?xml version="1.0" encoding="UTF-8"?>',
             '<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">',
-            '<plist version="1.0"><dict><key>DeviceList</key><array><dict><key>DeviceID</key><integer>3</integer><key>Properties</key><dict><key>ConnectionType</key><string>USB</string><key>DeviceID</key><integer>3</integer><key>SerialNumber</key><string>00008020-00063DD81AB9002E</string></dict></dict></array></dict></plist>',
+            '<plist version="1.0"><dict><key>DeviceList</key><array><dict><key>DeviceID</key><integer>3</integer><key>Properties</key><dict><key>ConnectionType</key><string>USB</string><key>DeviceID</key><integer>3</integer><key>SerialNumber</key><string>00008020-0011223344556677</string></dict></dict></array></dict></plist>',
           ].join("\n");
           const body = Buffer.from(xml, "utf8");
           const header = Buffer.alloc(16);
@@ -459,7 +459,7 @@ test("non-Xcode hosts discover attached USB iPhones via usbmuxd and return [] wh
   };
   const expectedDevice = [
     {
-      serial: "ios:00008020-00063DD81AB9002E",
+      serial: "ios:00008020-0011223344556677",
       name: "",
       model: "iPhone",
       platform: "ios",

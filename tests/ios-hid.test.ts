@@ -237,7 +237,7 @@ afterEach(async () => {
 });
 
 test("XPC codec round-trips every supported type with exact 4-byte alignment", () => {
-  const sampleUuid = iosHid.parseUuidBytes("AF230233-F40D-4A64-8C5D-A814298B6551");
+  const sampleUuid = iosHid.parseUuidBytes("11111111-2222-4333-8444-555555555555");
   const sampleDictionary: XpcDictionary = {
     a: null,
     ab: true,
@@ -351,14 +351,14 @@ test("buildDigitizerEvent and buildButtonEvent construct verified IndigoHID payl
 test("parseRemotectlDumpstate, parseDnsSdPort, and deriveTunnelPeerAddress parse real macOS formats", () => {
   const sampleDumpstate = [
     "Local device",
-    "\tUUID: AF230233-F40D-4A64-8C5D-A814298B6551",
+    "\tUUID: 11111111-2222-4333-8444-555555555555",
     "\tProduct Type: Mac14,6",
     "",
     "Found coredevice-44 (coredevice-device)",
     "\tState: connected (connectable)",
     "\tProperties: {",
     "\t\tInterfaceName => utun6",
-    "\t\tUniqueDeviceID => 00008020-00063DD81AB9002E",
+    "\t\tUniqueDeviceID => 00008020-0011223344556677",
     "\t}",
     "\tServices:",
     "\t\tcom.apple.coredevice.hid.indigo",
@@ -373,10 +373,10 @@ test("parseRemotectlDumpstate, parseDnsSdPort, and deriveTunnelPeerAddress parse
   ].join("\n");
 
   expect(iosHid.parseRemotectlDumpstate(sampleDumpstate)).toEqual({
-    localHostUuid: "AF230233-F40D-4A64-8C5D-A814298B6551",
+    localHostUuid: "11111111-2222-4333-8444-555555555555",
     devices: [
       {
-        udid: "00008020-00063DD81AB9002E",
+        udid: "00008020-0011223344556677",
         interfaceName: "utun6",
         hasIndigoService: true,
       },
@@ -395,9 +395,9 @@ test("parseRemotectlDumpstate, parseDnsSdPort, and deriveTunnelPeerAddress parse
   ).toBe(50546);
   expect(iosHid.parseDnsSdPort("no port here")).toBeUndefined();
 
-  expect(iosHid.deriveTunnelPeerAddress("fd1b:d52b:16fd::2")).toBe("fd1b:d52b:16fd::1");
-  expect(iosHid.deriveTunnelPeerAddress("fd1b:d52b:16fd:0:0:0:0:2")).toBe("fd1b:d52b:16fd::1");
-  expect(iosHid.deriveTunnelPeerAddress("fd1b:d52b:16fd::1%utun6")).toBe("fd1b:d52b:16fd::2");
+  expect(iosHid.deriveTunnelPeerAddress("fd00:1234:5678::2")).toBe("fd00:1234:5678::1");
+  expect(iosHid.deriveTunnelPeerAddress("fd00:1234:5678:0:0:0:0:2")).toBe("fd00:1234:5678::1");
+  expect(iosHid.deriveTunnelPeerAddress("fd00:1234:5678::1%utun6")).toBe("fd00:1234:5678::2");
   expect(iosHid.deriveTunnelPeerAddress("fe80::4cae:bc9a:2a12:b7c5")).toBeUndefined();
   expect(iosHid.deriveTunnelPeerAddress("2001:db8::2")).toBeUndefined();
   expect(iosHid.deriveTunnelPeerAddress("127.0.0.1")).toBeUndefined();
@@ -516,7 +516,7 @@ test("HTTP/2 RemoteXPC client completes handshake, echoes PING ACK, tracks odd m
 });
 
 test("connect discovers IndigoHID via tunneld + split-frame RSD handshake, caches endpoint, and invalidates stale cache", async () => {
-  const udid = "00008020-00063DD81AB9002E";
+  const udid = "00008020-0011223344556677";
   const indigoServer = await startMockRemoteXpcServer();
   let rsdHandshakes = 0;
 
