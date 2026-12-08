@@ -30,6 +30,111 @@ const editTypes = new Set([
   "XCUIElementTypeSearchField",
 ]);
 
+function isEditType(type?: string): boolean {
+  if (!type) return false;
+  return editTypes.has(type) || editTypes.has(`XCUIElementType${type}`);
+}
+
+function isTruthy(value: string | boolean | null | undefined): boolean {
+  return value === true || value === "1" || value === "true";
+}
+
+export type WdaSourceNode = {
+  type?: string;
+  label?: string | null;
+  name?: string | null;
+  rawIdentifier?: string | null;
+  value?: string | number | boolean | null;
+  isEnabled?: string | boolean;
+  isFocused?: string | boolean;
+  isHittable?: string | boolean;
+  rect?: { x: number; y: number; width: number; height: number };
+  children?: WdaSourceNode[];
+};
+
+export type UiControl = {
+  text: string;
+  desc: string;
+  id: string;
+  center: [number, number];
+  clickable: boolean;
+  focused: boolean;
+};
+
+export type ParsedControl = UiControl & {
+  rawLabel: string;
+  editable: boolean;
+};
+
+export function parseWdaSourceTree(root: WdaSourceNode): ParsedControl[] {
+  const controls: ParsedControl[] = [];
+
+  const visit = (node: WdaSourceNode) => {
+    const rect = node.rect;
+    if (
+      rect &&
+      typeof rect.x === "number" &&
+      typeof rect.y === "number" &&
+      typeof rect.width === "number" &&
+      typeof rect.height === "number" &&
+      Number.isFinite(rect.x) &&
+      Number.isFinite(rect.y) &&
+      Number.isFinite(rect.width) &&
+      Number.isFinite(rect.height) &&
+      rect.width > 0 &&
+      rect.height > 0 &&
+      rect.x + rect.width > 0 &&
+      rect.y + rect.height > 0
+    ) {
+      const label = node.label != null ? String(node.label) : "";
+      const rawValue = node.value !== null && node.value !== undefined ? String(node.value) : "";
+      const editable = isEditType(node.type);
+      const text = editable ? rawValue || label : label || rawValue;
+      const desc = label !== text ? label : "";
+      const id = node.name || node.rawIdentifier || "";
+      const clickable =
+        isTruthy(node.isEnabled) && (node.isHittable == null || isTruthy(node.isHittable));
+      controls.push({
+        text,
+        desc,
+        id,
+        center: [Math.floor(rect.x + rect.width / 2), Math.floor(rect.y + rect.height / 2)],
+        clickable,
+        focused: isTruthy(node.isFocused),
+        rawLabel: label,
+        editable,
+      });
+    }
+    if (Array.isArray(node.children)) {
+      for (const child of node.children) {
+        if (child && typeof child === "object") visit(child);
+      }
+    }
+  };
+
+  visit(root);
+  return controls;
+}
+
+function toUiControl(control: ParsedControl): UiControl {
+  return {
+    text: control.text,
+    desc: control.desc,
+    id: control.id,
+    center: control.center,
+    clickable: control.clickable,
+    focused: control.focused,
+  };
+}
+
+function matchesSelector(control: ParsedControl, on?: Selector): boolean {
+  if (on?.id !== undefined && control.id !== on.id) return false;
+  if (on?.text !== undefined && control.text !== on.text && control.rawLabel !== on.text) {
+    return false;
+  }
+  return true;
+}
+
 type Element = {
   [elementId]: string;
   type: string;
@@ -148,6 +253,9 @@ export async function buildIosCapabilities(udid: string, physical: boolean) {
     "appium:settings[shouldUseCompactResponses]": false,
     "appium:settings[elementResponseAttributes]":
       "type,rect,enabled,label,attribute/name,attribute/value,attribute/hittable",
+    "appium:settings[waitForIdleTimeout]": 0,
+    "appium:settings[animationCoolOffTimeout]": 0,
+    "appium:settings[snapshotMaxDepth]": 50,
   };
 }
 
@@ -189,13 +297,13 @@ async function request<T>(
   return reply.value;
 }
 
-function row(e: Element, focused?: string) {
+function row(e: Element, focused?: string): UiControl {
   if (!e[elementId] || !e.rect) {
     throw new Error("Appium did not return native element attributes.");
   }
   const value = e["attribute/value"] ?? "";
   const label = e.label ?? "";
-  const text = editTypes.has(e.type) ? value || label : label || value;
+  const text = isEditType(e.type) ? value || label : label || value;
   return {
     text,
     desc: label !== text ? label : "",
@@ -206,7 +314,7 @@ function row(e: Element, focused?: string) {
   };
 }
 
-function one(found: Element[]): Element {
+function one<T>(found: T[]): T {
   const first = found[0];
   if (found.length !== 1 || !first) {
     throw Object.assign(new Error(found.length ? "ambiguous" : "not_found"), {
@@ -265,6 +373,9 @@ const WDA_SETTINGS = {
   shouldUseCompactResponses: false,
   elementResponseAttributes:
     "type,rect,enabled,label,attribute/name,attribute/value,attribute/hittable",
+  waitForIdleTimeout: 0,
+  animationCoolOffTimeout: 0,
+  snapshotMaxDepth: 50,
 };
 
 type DirectSession = {
@@ -273,6 +384,7 @@ type DirectSession = {
   sessionId: string;
   prefix: string;
   settingsApplied: boolean;
+  sourceUnsupported?: boolean;
 };
 
 type AppiumSession = {
@@ -456,10 +568,45 @@ export class IPhone implements Phone {
     }
   }
 
-  private async controls(on?: Selector) {
-    const session = await this.ensureSession();
+  private async sourceControls(
+    session: DirectSession,
+    on?: Selector,
+  ): Promise<ParsedControl[] | undefined> {
+    if (session.sourceUnsupported) return undefined;
+    try {
+      const reply = await session.client.request<unknown>(
+        "GET",
+        "/source?format=json&excluded_attributes=visible",
+      );
+      if (!reply.value || typeof reply.value !== "object" || Array.isArray(reply.value)) {
+        session.sourceUnsupported = true;
+        return undefined;
+      }
+      return parseWdaSourceTree(reply.value as WdaSourceNode).filter((control) =>
+        matchesSelector(control, on),
+      );
+    } catch (error) {
+      if (
+        error instanceof WdaHttpError &&
+        (error.status === 404 ||
+          error.status === 405 ||
+          error.status === 501 ||
+          error.code === "unknown command" ||
+          error.code === "unsupported operation")
+      ) {
+        session.sourceUnsupported = true;
+        return undefined;
+      }
+      throw error;
+    }
+  }
+
+  private async elementControls(session: IosSession, on?: Selector): Promise<Element[]> {
     const quoted = (value: string) => `"${value.replaceAll("\\", "\\\\").replaceAll('"', '\\"')}"`;
-    const terms = ["visible == 1"];
+    const terms: string[] = [];
+    const includeVisible =
+      session.kind !== "direct" || (on?.id === undefined && on?.text === undefined);
+    if (includeVisible) terms.push("visible == 1");
     if (on?.id !== undefined) terms.push(`name == ${quoted(on.id)}`);
     if (on?.text !== undefined) {
       const value = quoted(on.text);
@@ -497,6 +644,20 @@ export class IPhone implements Phone {
         (on?.id === undefined || control.id === on.id) &&
         (on?.text === undefined || control.text === on.text || e.label === on.text)
       );
+    });
+  }
+
+  private async sendPointerActions(x: number, y: number, x2?: number, y2?: number): Promise<void> {
+    const actions = [
+      { type: "pointerMove", duration: 0, x, y },
+      { type: "pointerDown", button: 0 },
+      ...(x2 !== undefined && y2 !== undefined
+        ? [{ type: "pointerMove", duration: 300, x: x2, y: y2 }]
+        : []),
+      { type: "pointerUp", button: 0 },
+    ];
+    await this.call("/actions", {
+      actions: [{ type: "pointer", id: "finger", parameters: { pointerType: "touch" }, actions }],
     });
   }
 
@@ -556,8 +717,16 @@ export class IPhone implements Phone {
       return { ...image, points: { width, height } };
     }
     if (command === "wait") {
+      const session = await this.ensureSession();
       const start = performance.now();
-      while (!(await this.controls(selector)).length) {
+      const hasMatch = async (): Promise<boolean> => {
+        if (session.kind === "direct") {
+          const parsed = await this.sourceControls(session, selector);
+          if (parsed !== undefined) return parsed.length > 0;
+        }
+        return (await this.elementControls(session, selector)).length > 0;
+      };
+      while (!(await hasMatch())) {
         const left = 10_000 - (performance.now() - start);
         if (left <= 0) throw new Error("not_reached");
         await Bun.sleep(Math.min(200, left));
@@ -565,7 +734,19 @@ export class IPhone implements Phone {
       return { ms: Math.round(performance.now() - start) };
     }
     if (command === "ui" || command === "find") {
-      const found = await this.controls(selector);
+      const session = await this.ensureSession();
+      if (session.kind === "direct") {
+        const parsed = await this.sourceControls(session, selector);
+        if (parsed !== undefined) {
+          if (command === "find") return toUiControl(one(parsed));
+          return {
+            elements: parsed
+              .filter((e) => e.text || e.desc || e.id || e.clickable)
+              .map(toUiControl),
+          };
+        }
+      }
+      const found = await this.elementControls(session, selector);
       const focused = (await this.active())?.[elementId];
       if (command === "find") return row(one(found), focused);
       return {
@@ -664,31 +845,36 @@ export class IPhone implements Phone {
       if (words.length !== (command === "swipe" ? 4 : 2) || words.some((w) => !/^\d+$/.test(w))) {
         throw new Error("invalid_coordinates");
       }
-      const [x, y, x2, y2] = words.map(Number);
-      const actions = [
-        { type: "pointerMove", duration: 0, x, y },
-        { type: "pointerDown", button: 0 },
-        ...(command === "swipe" ? [{ type: "pointerMove", duration: 300, x: x2, y: y2 }] : []),
-        { type: "pointerUp", button: 0 },
-      ];
+      const [x, y, x2, y2] = words.map(Number) as [number, number, number?, number?];
       await this.ensureSession();
       await beforeInput();
-      await this.call("/actions", {
-        actions: [{ type: "pointer", id: "finger", parameters: { pointerType: "touch" }, actions }],
-      });
+      await this.sendPointerActions(x, y, x2, y2);
       return null;
     }
     if (command === "tap") {
-      const target = one(await this.controls(selector));
+      const session = await this.ensureSession();
+      if (session.kind === "direct") {
+        const parsed = await this.sourceControls(session, selector);
+        if (parsed !== undefined) {
+          const target = one(parsed);
+          await beforeInput();
+          await this.sendPointerActions(target.center[0], target.center[1]);
+          return toUiControl(target);
+        }
+      }
+      const target = one(await this.elementControls(session, selector));
       const focused = (await this.active())?.[elementId];
       await beforeInput();
       await this.call(`/element/${encodeURIComponent(target[elementId])}/click`, {});
       return row(target, focused);
     }
     if (command === "set-text") {
+      const session = await this.ensureSession();
       const active = await this.active();
-      const field = selector ? one(await this.controls(selector)) : one(active ? [active] : []);
-      if (!editTypes.has(field.type)) throw new Error("not_editable");
+      const field = selector
+        ? one(await this.elementControls(session, selector))
+        : one(active ? [active] : []);
+      if (!isEditType(field.type)) throw new Error("not_editable");
       const id = field[elementId];
       const path = `/element/${encodeURIComponent(id)}`;
       if (active?.[elementId] !== id) {

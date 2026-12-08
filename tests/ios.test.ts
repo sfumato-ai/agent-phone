@@ -5,7 +5,15 @@ import { createConnection, createServer, type Server } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import * as env from "../src/env";
-import { buildIosCapabilities, IPhone, resolveIosKey, validateIosRemotePath } from "../src/ios";
+import {
+  buildIosCapabilities,
+  IPhone,
+  parseWdaSourceTree,
+  resolveIosKey,
+  type UiControl,
+  validateIosRemotePath,
+  type WdaSourceNode,
+} from "../src/ios";
 import { encodeXmlPlist, parseXmlPlist } from "../src/usbmux";
 
 const key = "element-6066-11e4-a52e-4f735466cecf";
@@ -354,6 +362,9 @@ test("concurrent physical and simulated devices get distinct WDA ports, derived 
     "appium:settings[shouldUseCompactResponses]": false,
     "appium:settings[elementResponseAttributes]":
       "type,rect,enabled,label,attribute/name,attribute/value,attribute/hittable",
+    "appium:settings[waitForIdleTimeout]": 0,
+    "appium:settings[animationCoolOffTimeout]": 0,
+    "appium:settings[snapshotMaxDepth]": 50,
   });
   expect(usbCaps).not.toHaveProperty("appium:shouldUseCompactResponses");
   expect(usbCaps).not.toHaveProperty("appium:elementResponseAttributes");
@@ -361,6 +372,9 @@ test("concurrent physical and simulated devices get distinct WDA ports, derived 
     "appium:settings[shouldUseCompactResponses]": false,
     "appium:settings[elementResponseAttributes]":
       "type,rect,enabled,label,attribute/name,attribute/value,attribute/hittable",
+    "appium:settings[waitForIdleTimeout]": 0,
+    "appium:settings[animationCoolOffTimeout]": 0,
+    "appium:settings[snapshotMaxDepth]": 50,
   });
   expect(simCaps).not.toHaveProperty("appium:xcodeOrgId");
   expect(simCaps).not.toHaveProperty("appium:wdaRemotePort");
@@ -572,6 +586,34 @@ test("physical IPhone uses direct usbmuxd WDA without touching Appium and keeps 
   const jpeg = Buffer.from([0xff, 0xd8, 0xff, 0xe0, 0xff, 0xd9]).toString("base64");
   let activeSid: string | null = null;
 
+  const sourceTree: WdaSourceNode = {
+    type: "Application",
+    name: null,
+    label: null,
+    isEnabled: "0",
+    rect: { x: 0, y: 0, width: 393, height: 852 },
+    children: [
+      {
+        type: "TextField",
+        label: "Search",
+        name: "query",
+        value: "Café",
+        isEnabled: "1",
+        isFocused: "1",
+        rect: { x: 2, y: 4, width: 10, height: 12 },
+      },
+      {
+        type: "Button",
+        label: "Search",
+        name: "go",
+        value: null,
+        isEnabled: "1",
+        isFocused: "0",
+        rect: { x: 20, y: 40, width: 80, height: 40 },
+      },
+    ],
+  };
+
   appium(() => {
     throw new Error("Appium should not be called while direct WDA is healthy");
   });
@@ -587,14 +629,14 @@ test("physical IPhone uses direct usbmuxd WDA without touching Appium and keeps 
     if (path === "/session/wda-warm-1/appium/settings") return { value: {} };
     if (path === "/wda/activeAppInfo") return { value: { bundleId: "com.apple.Preferences" } };
     if (path === "/wda/locked") return { value: false };
+    if (method === "GET" && path === "/source?format=json&excluded_attributes=visible") {
+      return { value: sourceTree };
+    }
     if (path === "/session/wda-warm-1/elements") {
       if (body.using === "class name" && body.value === "XCUIElementTypeKeyboard") {
         return { value: [{ [key]: "kb" }] };
       }
       return { value: [field, button] };
-    }
-    if (path === "/session/wda-warm-1/element/active") {
-      return { status: 404, value: { error: "no such element", message: "none" } };
     }
     if (path === "/session/wda-warm-1/wda/apps/terminate") {
       return { status: 500, value: { error: "unknown error", message: "not running" } };
@@ -632,19 +674,59 @@ test("physical IPhone uses direct usbmuxd WDA without touching Appium and keeps 
     };
     expect(ui.elements.map((e) => e.id)).toEqual(["query", "go"]);
 
-    await usbPhone.drive("tap", [], { id: "go" }, beforeInput);
+    const tapped = await usbPhone.drive("tap", [], { id: "go" }, beforeInput);
+    expect(tapped).toEqual({
+      text: "Search",
+      desc: "",
+      id: "go",
+      center: [60, 60],
+      clickable: true,
+      focused: false,
+    });
     await usbPhone.close();
 
     // Zero Appium calls and zero DELETE /session calls to WDA.
     expect(calls).toHaveLength(0);
     expect(mockWda.wdaCalls.some((c) => c.method === "DELETE")).toBe(false);
     expect(mockWda.wdaCalls.filter((c) => c.path === "/session")).toHaveLength(1);
-    expect(mockWda.wdaCalls.filter((c) => c.path.endsWith("/appium/settings"))).toHaveLength(1);
+    const settingsCalls = mockWda.wdaCalls.filter((c) => c.path.endsWith("/appium/settings"));
+    expect(settingsCalls).toHaveLength(1);
+    expect(settingsCalls[0]?.body).toMatchObject({
+      settings: {
+        waitForIdleTimeout: 0,
+        animationCoolOffTimeout: 0,
+        snapshotMaxDepth: 50,
+      },
+    });
     expect(
-      mockWda.wdaCalls.find(
-        (c) => c.path === "/session/wda-warm-1/elements" && c.body.using === "predicate string",
+      mockWda.wdaCalls.filter(
+        (c) => c.method === "GET" && c.path === "/source?format=json&excluded_attributes=visible",
       ),
-    ).toBeDefined();
+    ).toHaveLength(2);
+    expect(
+      mockWda.wdaCalls.some(
+        (c) =>
+          c.path === "/session/wda-warm-1/elements" &&
+          String(c.body.value ?? "").includes("visible == 1"),
+      ),
+    ).toBe(false);
+    expect(mockWda.wdaCalls.some((c) => c.path.endsWith("/element/active"))).toBe(false);
+    const actionCalls = mockWda.wdaCalls.filter((c) => c.path === "/session/wda-warm-1/actions");
+    expect(actionCalls).toHaveLength(2);
+    expect(actionCalls[1]?.body).toEqual({
+      actions: [
+        {
+          type: "pointer",
+          id: "finger",
+          parameters: { pointerType: "touch" },
+          actions: [
+            { type: "pointerMove", duration: 0, x: 60, y: 60 },
+            { type: "pointerDown", button: 0 },
+            { type: "pointerUp", button: 0 },
+          ],
+        },
+      ],
+    });
     expect(
       mockWda.wdaCalls.filter((c) => c.path.includes("/wda/apps/")).map((c) => c.path),
     ).toEqual([
@@ -736,5 +818,480 @@ test("falls back transparently to Appium when direct WDA is unreachable and rout
   } finally {
     await usbPhone2.close();
     await muxUp.stop();
+  }
+});
+
+test("parseWdaSourceTree parses iOS 18 Calculator and Settings WDA JSON trees accurately", () => {
+  const calculatorTree: WdaSourceNode = {
+    type: "Application",
+    label: "Calculator",
+    name: "Calculator",
+    rawIdentifier: null,
+    value: null,
+    isEnabled: "1",
+    isFocused: "0",
+    rect: { x: 0, y: 0, width: 414, height: 896 },
+    children: [
+      {
+        type: "Other",
+        label: null,
+        name: null,
+        isEnabled: "0",
+        rect: { x: 0, y: 0, width: 0, height: 0 },
+        children: [
+          {
+            type: "StaticText",
+            label: "Result",
+            name: "Result",
+            value: "0",
+            isEnabled: "1",
+            isFocused: "0",
+            rect: { x: 24, y: 210, width: 366, height: 96 },
+          },
+          {
+            type: "Button",
+            label: "7",
+            name: null,
+            rawIdentifier: "calc.digit.7",
+            value: null,
+            isEnabled: "1",
+            isFocused: "0",
+            isHittable: "1",
+            rect: { x: 16, y: 500, width: 88, height: 88 },
+          },
+          {
+            type: "Button",
+            label: "OffscreenLeft",
+            name: "offscreen",
+            isEnabled: "1",
+            rect: { x: -100, y: 20, width: 80, height: 40 },
+          },
+          {
+            type: "Button",
+            label: "OffscreenTop",
+            name: "offscreen-top",
+            isEnabled: "1",
+            rect: { x: 10, y: -40, width: 80, height: 40 },
+          },
+          {
+            type: "Button",
+            label: "NoRect",
+            name: "no-rect",
+            isEnabled: "1",
+          },
+          {
+            type: "Button",
+            label: "ZeroHeight",
+            name: "zero-h",
+            isEnabled: "1",
+            rect: { x: 10, y: 10, width: 80, height: 0 },
+          },
+          {
+            type: "Button",
+            label: "Covered",
+            name: "covered",
+            isEnabled: "1",
+            isHittable: "0",
+            rect: { x: 20, y: 20, width: 40, height: 40 },
+          },
+        ],
+      },
+    ],
+  };
+
+  const calcControls = parseWdaSourceTree(calculatorTree);
+  expect(calcControls).toEqual([
+    {
+      text: "Calculator",
+      desc: "",
+      id: "Calculator",
+      center: [207, 448],
+      clickable: true,
+      focused: false,
+      rawLabel: "Calculator",
+      editable: false,
+    },
+    {
+      text: "Result",
+      desc: "",
+      id: "Result",
+      center: [207, 258],
+      clickable: true,
+      focused: false,
+      rawLabel: "Result",
+      editable: false,
+    },
+    {
+      text: "7",
+      desc: "",
+      id: "calc.digit.7",
+      center: [60, 544],
+      clickable: true,
+      focused: false,
+      rawLabel: "7",
+      editable: false,
+    },
+    {
+      text: "Covered",
+      desc: "",
+      id: "covered",
+      center: [40, 40],
+      clickable: false,
+      focused: false,
+      rawLabel: "Covered",
+      editable: false,
+    },
+  ]);
+
+  const settingsTree: WdaSourceNode = {
+    type: "XCUIElementTypeApplication",
+    label: "Settings",
+    name: "Settings",
+    isEnabled: true,
+    isFocused: false,
+    rect: { x: 0, y: 0, width: 414, height: 896 },
+    children: [
+      {
+        type: "SearchField",
+        label: "Search",
+        name: "settings.search",
+        value: "Wi-Fi",
+        isEnabled: true,
+        isFocused: true,
+        rect: { x: 16, y: 98, width: 382, height: 36 },
+      },
+      {
+        type: "XCUIElementTypeTextField",
+        label: "Proxy Host",
+        name: "proxy.host",
+        value: null,
+        isEnabled: "1",
+        isFocused: "0",
+        rect: { x: 16, y: 150, width: 382, height: 44 },
+      },
+      {
+        type: "Cell",
+        label: "Wi-Fi",
+        name: "WIFI",
+        value: "HomeNet",
+        isEnabled: "1",
+        isFocused: "0",
+        rect: { x: 0, y: 220, width: 414, height: 44 },
+      },
+      {
+        type: "StaticText",
+        label: null,
+        name: null,
+        value: 0,
+        isEnabled: false,
+        rect: { x: 16, y: 280, width: 60, height: 20 },
+      },
+    ],
+  };
+
+  expect(parseWdaSourceTree(settingsTree)).toEqual([
+    {
+      text: "Settings",
+      desc: "",
+      id: "Settings",
+      center: [207, 448],
+      clickable: true,
+      focused: false,
+      rawLabel: "Settings",
+      editable: false,
+    },
+    {
+      text: "Wi-Fi",
+      desc: "Search",
+      id: "settings.search",
+      center: [207, 116],
+      clickable: true,
+      focused: true,
+      rawLabel: "Search",
+      editable: true,
+    },
+    {
+      text: "Proxy Host",
+      desc: "",
+      id: "proxy.host",
+      center: [207, 172],
+      clickable: true,
+      focused: false,
+      rawLabel: "Proxy Host",
+      editable: true,
+    },
+    {
+      text: "Wi-Fi",
+      desc: "",
+      id: "WIFI",
+      center: [207, 242],
+      clickable: true,
+      focused: false,
+      rawLabel: "Wi-Fi",
+      editable: false,
+    },
+    {
+      text: "0",
+      desc: "",
+      id: "",
+      center: [46, 290],
+      clickable: false,
+      focused: false,
+      rawLabel: "",
+      editable: false,
+    },
+  ]);
+});
+
+test("direct WDA uses single-shot /source for ui, find, wait, and selector tap with zero visible == 1 calls", async () => {
+  const udid = "00008110-0012345678900020";
+  const sockPath = join(cache, "usbmuxd-source");
+  let sourcePollCount = 0;
+
+  const calculatorReadyTree: WdaSourceNode = {
+    type: "Application",
+    label: "Calculator",
+    name: "Calculator",
+    isEnabled: "1",
+    isFocused: "0",
+    rect: { x: 0, y: 0, width: 414, height: 896 },
+    children: [
+      {
+        type: "Button",
+        label: "7",
+        name: "digit-7",
+        isEnabled: "1",
+        isFocused: "0",
+        rect: { x: 16, y: 500, width: 88, height: 88 },
+      },
+      {
+        type: "Button",
+        label: "Plus",
+        name: "op-plus-1",
+        isEnabled: "1",
+        isFocused: "0",
+        rect: { x: 310, y: 600, width: 88, height: 88 },
+      },
+      {
+        type: "Button",
+        label: "Plus",
+        name: "op-plus-2",
+        isEnabled: "1",
+        isFocused: "0",
+        rect: { x: 310, y: 700, width: 88, height: 88 },
+      },
+      {
+        type: "TextField",
+        label: "Formula",
+        name: "query",
+        value: "7+1",
+        isEnabled: "1",
+        isFocused: "1",
+        rect: { x: 20, y: 120, width: 374, height: 48 },
+      },
+    ],
+  };
+
+  let activeEl: typeof field | undefined;
+  const mockWda = await startMockUsbmuxWda(sockPath, udid, ({ method, path, body }) => {
+    if (method === "GET" && path === "/status") {
+      return { sessionId: "wda-src-1", value: { ready: true } };
+    }
+    if (method === "GET" && path === "/source?format=json&excluded_attributes=visible") {
+      sourcePollCount += 1;
+      // First wait poll returns tree without digit-7; second poll shows it.
+      if (sourcePollCount === 1) {
+        return {
+          value: {
+            type: "Application",
+            label: "Calculator",
+            name: "Calculator",
+            isEnabled: "1",
+            rect: { x: 0, y: 0, width: 414, height: 896 },
+            children: [],
+          },
+        };
+      }
+      return { value: calculatorReadyTree };
+    }
+    if (path === "/session/wda-src-1/element/active") {
+      return activeEl
+        ? { value: activeEl }
+        : { status: 404, value: { error: "no such element", message: "none" } };
+    }
+    if (path === "/session/wda-src-1/elements") {
+      return { value: [field] };
+    }
+    if (path === "/session/wda-src-1/element/field/click") {
+      activeEl = field;
+      return { value: null };
+    }
+    if (
+      path === "/session/wda-src-1/element/field/clear" ||
+      path === "/session/wda-src-1/element/field/value"
+    ) {
+      return { value: null };
+    }
+    if (path === "/session/wda-src-1/actions") {
+      return { value: null };
+    }
+    throw new Error(`Unexpected WDA call: ${method} ${path} ${JSON.stringify(body)}`);
+  });
+
+  process.env.AGENT_PHONE_USBMUX_SOCKET = sockPath;
+  const usbPhone = new IPhone(udid, true);
+  try {
+    const waited = (await usbPhone.drive("wait", [], { id: "digit-7" }, beforeInput)) as {
+      ms: number;
+    };
+    expect(waited.ms).toBeGreaterThanOrEqual(0);
+    expect(sourcePollCount).toBe(2);
+
+    const ui = (await usbPhone.drive("ui", [], undefined, beforeInput)) as {
+      elements: UiControl[];
+    };
+    expect(ui.elements.map((e) => e.id)).toEqual([
+      "Calculator",
+      "digit-7",
+      "op-plus-1",
+      "op-plus-2",
+      "query",
+    ]);
+    expect(ui.elements.at(-1)).toEqual({
+      text: "7+1",
+      desc: "Formula",
+      id: "query",
+      center: [207, 144],
+      clickable: true,
+      focused: true,
+    });
+
+    // find matches rawLabel ("Formula") as well as value ("7+1").
+    expect(await usbPhone.drive("find", [], { text: "Formula" }, beforeInput)).toEqual({
+      text: "7+1",
+      desc: "Formula",
+      id: "query",
+      center: [207, 144],
+      clickable: true,
+      focused: true,
+    });
+
+    await expect(
+      usbPhone.drive("find", [], { text: "Missing" }, beforeInput),
+    ).rejects.toMatchObject({
+      message: "not_found",
+      matches: 0,
+    });
+    await expect(usbPhone.drive("tap", [], { text: "Plus" }, beforeInput)).rejects.toMatchObject({
+      message: "ambiguous",
+      matches: 2,
+    });
+
+    // A rejected beforeInput check prevents the W3C pointer tap.
+    const deny = mock(async () => {
+      throw new Error("lease_lost");
+    });
+    await expect(usbPhone.drive("tap", [], { id: "digit-7" }, deny)).rejects.toThrow("lease_lost");
+    expect(mockWda.wdaCalls.some((c) => c.path.endsWith("/actions"))).toBe(false);
+
+    // Valid selector tap sends W3C pointer actions to center [60, 544].
+    const tapped = await usbPhone.drive("tap", [], { id: "digit-7" }, beforeInput);
+    expect(tapped).toEqual({
+      text: "7",
+      desc: "",
+      id: "digit-7",
+      center: [60, 544],
+      clickable: true,
+      focused: false,
+    });
+    expect(mockWda.wdaCalls.filter((c) => c.path === "/session/wda-src-1/actions")).toEqual([
+      {
+        method: "POST",
+        path: "/session/wda-src-1/actions",
+        body: {
+          actions: [
+            {
+              type: "pointer",
+              id: "finger",
+              parameters: { pointerType: "touch" },
+              actions: [
+                { type: "pointerMove", duration: 0, x: 60, y: 544 },
+                { type: "pointerDown", button: 0 },
+                { type: "pointerUp", button: 0 },
+              ],
+            },
+          ],
+        },
+      },
+    ]);
+
+    // Zero /element/active or /elements calls occurred for wait/ui/find/tap.
+    expect(mockWda.wdaCalls.some((c) => c.path.endsWith("/element/active"))).toBe(false);
+    expect(mockWda.wdaCalls.some((c) => c.path.endsWith("/elements"))).toBe(false);
+
+    // set-text by id uses narrow predicate WITHOUT visible == 1.
+    await usbPhone.drive("set-text", ["42"], { id: "query" }, beforeInput);
+    const elementQueries = mockWda.wdaCalls.filter((c) => c.path === "/session/wda-src-1/elements");
+    expect(elementQueries).toEqual([
+      {
+        method: "POST",
+        path: "/session/wda-src-1/elements",
+        body: { using: "predicate string", value: 'name == "query"' },
+      },
+    ]);
+    expect(mockWda.wdaCalls.some((c) => String(c.body.value ?? "").includes("visible == 1"))).toBe(
+      false,
+    );
+  } finally {
+    await usbPhone.close();
+    await mockWda.stop();
+  }
+});
+
+test("direct WDA falls back cleanly to /elements when /source returns 404", async () => {
+  const udid = "00008110-0012345678900021";
+  const sockPath = join(cache, "usbmuxd-fallback");
+
+  const mockWda = await startMockUsbmuxWda(sockPath, udid, ({ method, path }) => {
+    if (method === "GET" && path === "/status") {
+      return { sessionId: "wda-fb-1", value: { ready: true } };
+    }
+    if (method === "GET" && path === "/source?format=json&excluded_attributes=visible") {
+      return { status: 404, value: { error: "unknown command", message: "not supported" } };
+    }
+    if (path === "/session/wda-fb-1/elements") {
+      return { value: [field, button] };
+    }
+    if (path === "/session/wda-fb-1/element/active") {
+      return { value: field };
+    }
+    if (path === "/session/wda-fb-1/element/button/click") {
+      return { value: null };
+    }
+    return { value: null };
+  });
+
+  process.env.AGENT_PHONE_USBMUX_SOCKET = sockPath;
+  const usbPhone = new IPhone(udid, true);
+  try {
+    const ui = (await usbPhone.drive("ui", [], undefined, beforeInput)) as {
+      elements: Array<{ id: string }>;
+    };
+    expect(ui.elements.map((e) => e.id)).toEqual(["query", "go"]);
+
+    const tapped = await usbPhone.drive("tap", [], { id: "go" }, beforeInput);
+    expect(tapped).toMatchObject({ id: "go", text: "Search" });
+
+    // /source was probed once, cached as unsupported, and /elements handled both commands.
+    expect(
+      mockWda.wdaCalls.filter((c) => c.path === "/source?format=json&excluded_attributes=visible"),
+    ).toHaveLength(1);
+    expect(mockWda.wdaCalls.filter((c) => c.path === "/session/wda-fb-1/elements")).toHaveLength(2);
+    expect(mockWda.wdaCalls.some((c) => c.path === "/session/wda-fb-1/element/button/click")).toBe(
+      true,
+    );
+  } finally {
+    await usbPhone.close();
+    await mockWda.stop();
   }
 });
