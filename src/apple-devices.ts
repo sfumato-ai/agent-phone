@@ -82,16 +82,31 @@ type Hardware = {
   reality?: string;
 };
 
+type DeveloperModeStatus = string | { disabled?: object; enabled?: object };
+
+type OsVersionNumber = string | { stringValue?: string };
+
 type Connection = {
   pairingState?: string;
   transportType?: string;
+  state?: string;
   tunnelState?: string;
+};
+
+type DeviceState = {
+  name?: string;
+  bootState?: string;
+  developerModeStatus?: DeveloperModeStatus;
+};
+
+type Software = {
+  osVersionNumber?: OsVersionNumber;
 };
 
 type DeviceProperties = {
   name?: string;
-  osVersionNumber?: string;
-  developerModeStatus?: string;
+  osVersionNumber?: OsVersionNumber;
+  developerModeStatus?: DeveloperModeStatus;
 };
 
 type Physical = {
@@ -99,12 +114,25 @@ type Physical = {
   properties?: {
     hardware?: Hardware;
     connection?: Connection;
+    state?: DeviceState;
+    software?: Software;
     device?: DeviceProperties;
   };
   hardwareProperties?: Hardware;
   connectionProperties?: Connection;
   deviceProperties?: DeviceProperties;
 };
+
+function isDeveloperModeDisabled(status?: DeveloperModeStatus): boolean {
+  return (
+    status === "disabled" || (typeof status === "object" && status !== null && "disabled" in status)
+  );
+}
+
+function parseOsVersionNumber(version?: OsVersionNumber): string {
+  if (typeof version === "string") return version;
+  return version?.stringValue ?? "";
+}
 
 async function usbPhones(dir: string): Promise<DeviceInfo[]> {
   const temp = await mkdtemp(join(tmpdir(), "agent-phone-xcode-"));
@@ -123,6 +151,8 @@ async function usbPhones(dir: string): Promise<DeviceInfo[]> {
     for (const device of report.result.devices) {
       const hw = device.properties?.hardware ?? device.hardwareProperties;
       const connection = device.properties?.connection ?? device.connectionProperties;
+      const devState = device.properties?.state;
+      const software = device.properties?.software;
       const dev = device.properties?.device ?? device.deviceProperties;
       if (
         !hw?.udid ||
@@ -133,19 +163,23 @@ async function usbPhones(dir: string): Promise<DeviceInfo[]> {
       }
       if (connection?.transportType !== "wired") continue;
 
+      const developerModeStatus = devState?.developerModeStatus ?? dev?.developerModeStatus;
       let state: string;
       let problem: string | null;
       if (connection.pairingState !== "paired") {
         state = "unauthorized";
         problem = "unpaired";
-      } else if (dev?.developerModeStatus === "disabled") {
+      } else if (isDeveloperModeDisabled(developerModeStatus)) {
         state = "unauthorized";
         problem = "developer_mode_disabled";
       } else {
         const reachable =
           device.state === "available" ||
           device.state === "connected" ||
+          connection.state === "available" ||
+          connection.state === "connected" ||
           connection.tunnelState !== "unavailable" ||
+          devState !== undefined ||
           dev !== undefined;
         state = reachable ? "device" : "offline";
         problem = reachable ? null : "offline";
@@ -153,11 +187,13 @@ async function usbPhones(dir: string): Promise<DeviceInfo[]> {
 
       phones.push({
         serial: `ios:${hw.udid}`,
-        name: dev?.name ?? "",
+        name: devState?.name ?? dev?.name ?? "",
         model: hw.marketingName ?? hw.productType,
         platform: "ios",
         kind: "usb",
-        osVersion: dev?.osVersionNumber ?? "",
+        osVersion:
+          parseOsVersionNumber(software?.osVersionNumber) ||
+          parseOsVersionNumber(dev?.osVersionNumber),
         state,
         problem,
       });

@@ -200,6 +200,87 @@ test("Xcode discovery returns simulators with osVersion and wired USB iPhones in
   ]);
 });
 
+test("parses Xcode 27.1 devicectl properties.state and properties.software without deprecated deviceProperties", async () => {
+  const xcode27Devices = [
+    {
+      identifier: "xcode27-devmode-off",
+      properties: {
+        hardware: {
+          udid: "00008020-0011223344556677",
+          productType: "iPhone11,8",
+          marketingName: "iPhone XR",
+          reality: "physical",
+        },
+        connection: {
+          pairingState: "paired",
+          transportType: "wired",
+          state: "connected",
+          tunnelState: "unavailable",
+        },
+        state: {
+          name: "iPhone",
+          bootState: "booted",
+          developerModeStatus: { disabled: {} },
+        },
+        software: {
+          osVersionNumber: { stringValue: "18.7.12" },
+        },
+      },
+    },
+    {
+      identifier: "xcode27-devmode-on",
+      properties: {
+        hardware: {
+          udid: "00008020-0099887766554433",
+          productType: "iPhone11,8",
+          marketingName: "iPhone XR",
+          reality: "physical",
+        },
+        connection: {
+          pairingState: "paired",
+          transportType: "wired",
+          state: "connected",
+          tunnelState: "connected",
+        },
+        state: {
+          name: "iPhone Ready",
+          bootState: "booted",
+          developerModeStatus: { enabled: {} },
+        },
+        software: {
+          osVersionNumber: { stringValue: "18.7.12" },
+        },
+      },
+    },
+  ];
+  const found = await runScript(
+    'import { listAppleDevices } from "./src/apple-devices"; console.log(JSON.stringify(await listAppleDevices("usb")))',
+    { PHONES: JSON.stringify({ result: { devices: xcode27Devices } }) },
+  );
+  expect(found).toEqual([
+    {
+      serial: "ios:00008020-0011223344556677",
+      name: "iPhone",
+      model: "iPhone XR",
+      platform: "ios",
+      kind: "usb",
+      osVersion: "18.7.12",
+      state: "unauthorized",
+      problem: "developer_mode_disabled",
+    },
+    {
+      serial: "ios:00008020-0099887766554433",
+      name: "iPhone Ready",
+      model: "iPhone XR",
+      platform: "ios",
+      kind: "usb",
+      osVersion: "18.7.12",
+      state: "device",
+      problem: null,
+    },
+  ]);
+});
+
 test("direct discovery skips the unused Xcode tool", async () => {
   expect(await discover("simulator", "devicectl")).toHaveLength(2);
   expect(await discover("usb", "simctl")).toHaveLength(4);

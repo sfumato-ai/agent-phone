@@ -140,8 +140,8 @@ export async function buildIosCapabilities(udid: string, physical: boolean) {
     "appium:autoLaunch": false,
     "appium:shouldTerminateApp": false,
     "appium:screenshotQuality": 1,
-    "appium:shouldUseCompactResponses": false,
-    "appium:elementResponseAttributes":
+    "appium:settings[shouldUseCompactResponses]": false,
+    "appium:settings[elementResponseAttributes]":
       "type,rect,enabled,label,attribute/name,attribute/value,attribute/hittable",
   };
 }

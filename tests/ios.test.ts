@@ -344,6 +344,16 @@ test("concurrent physical and simulated devices get distinct WDA ports, derived 
     "appium:xcodeOrgId": "TEAM123456",
     "appium:xcodeSigningId": "Apple Development",
     "appium:updatedWDABundleId": "com.example.wda",
+    "appium:settings[shouldUseCompactResponses]": false,
+    "appium:settings[elementResponseAttributes]":
+      "type,rect,enabled,label,attribute/name,attribute/value,attribute/hittable",
+  });
+  expect(usbCaps).not.toHaveProperty("appium:shouldUseCompactResponses");
+  expect(usbCaps).not.toHaveProperty("appium:elementResponseAttributes");
+  expect(simCaps).toMatchObject({
+    "appium:settings[shouldUseCompactResponses]": false,
+    "appium:settings[elementResponseAttributes]":
+      "type,rect,enabled,label,attribute/name,attribute/value,attribute/hittable",
   });
   expect(simCaps).not.toHaveProperty("appium:xcodeOrgId");
   expect(simCaps).not.toHaveProperty("appium:wdaRemotePort");
