@@ -28,6 +28,14 @@ const META_SHIFT_ON = 1;
 const META_ALT_ON = 2;
 const META_CTRL_ON = 4096;
 
+const WDA_MIRROR_SETTINGS = {
+  waitForIdleTimeout: 0,
+  animationCoolOffTimeout: 0,
+  mjpegServerFramerate: 60,
+  mjpegServerScreenshotQuality: 80,
+  mjpegScalingFactor: 100,
+} as const;
+
 const PUNCTUATION_KEYS: Record<number, readonly [string, string]> = {
   55: [",", "<"],
   56: [".", ">"],
@@ -49,13 +57,17 @@ type FramePacket = Extract<MirrorPacket, { kind: "frame" }>;
 type Subscriber = (event: MirrorEvent) => void;
 
 type ActiveTouch = {
-  downX: number;
-  downY: number;
+  x: number;
+  y: number;
+  width: number;
+  height: number;
 };
 
 type PendingScroll = {
   x: number;
   y: number;
+  width: number;
+  height: number;
   hScroll: number;
   vScroll: number;
 };
@@ -71,14 +83,21 @@ type MirrorTransport =
       client: WdaClient;
       prefix: string;
       wdaLocalPort: number;
-      reconnect: () => Promise<DirectWdaConnection>;
+      reconnect: (forceNewSession?: boolean) => Promise<DirectWdaConnection>;
     }
   | { kind: "appium"; endpoint: string };
+
+type ReadyControl = {
+  transport: MirrorTransport;
+  deviceWidth: number;
+  deviceHeight: number;
+  streamJpegSource: (startMs: number) => Promise<void>;
+};
 
 type StreamingState = {
   phase: "streaming";
   abort: AbortController;
-  transport: MirrorTransport;
+  getTransport: () => Promise<MirrorTransport>;
   deviceWidth: number;
   deviceHeight: number;
   touch?: ActiveTouch;
@@ -371,6 +390,13 @@ function hardwareActionForKeycode(keycode: number): HardwareAction | null {
   }
 }
 
+function isStaleSessionError(error: unknown): boolean {
+  return (
+    error instanceof WdaHttpError &&
+    (error.code === "invalid session id" || error.code === "session not created")
+  );
+}
+
 async function directRequest<T>(
   transport: Extract<MirrorTransport, { kind: "direct" }>,
   method: "GET" | "POST" | "DELETE",
@@ -384,13 +410,15 @@ async function directRequest<T>(
       ? `${transport.prefix}${sessionRelativeOrRootPath}`
       : sessionRelativeOrRootPath;
   const client = transport.client;
+  const prefix = transport.prefix;
   try {
     return await client.request<T>(method, buildPath(), body, timeoutMs);
   } catch (error) {
-    if (error instanceof WdaHttpError) throw error;
-    if (transport.client === client) {
-      // [NOTE] WDA's RoutingHTTPServer closes idle keep-alive sockets after a few seconds of inactivity.
-      const fresh = await transport.reconnect();
+    const staleSession = isStaleSessionError(error);
+    if (error instanceof WdaHttpError && !staleSession) throw error;
+    if (transport.client === client && transport.prefix === prefix) {
+      // [NOTE] WDA closes idle keep-alive sockets and drops sessions across restarts; reconnect and force a fresh session when stale.
+      const fresh = await transport.reconnect(staleSession);
       transport.client = fresh.client;
       transport.prefix = fresh.prefix;
     }
@@ -648,7 +676,15 @@ async function sendTextInput(
   }
 }
 
+function logMirrorInputError(serial: string, error: unknown): void {
+  const message = error instanceof Error ? error.message : String(error);
+  process.stderr.write(
+    `${JSON.stringify({ event: "ios.mirror.input.failed", serial, error: message })}\n`,
+  );
+}
+
 function enqueueInput(
+  serial: string,
   hub: IosMirrorHub,
   task: (transport: MirrorTransport, signal: AbortSignal) => Promise<void>,
 ): boolean {
@@ -657,9 +693,14 @@ function enqueueInput(
   state.inputChain = state.inputChain
     .then(async () => {
       if (hub.state !== state || state.abort.signal.aborted) return;
-      await task(state.transport, state.abort.signal);
+      const transport = await state.getTransport();
+      if (hub.state !== state || state.abort.signal.aborted) return;
+      await task(transport, state.abort.signal);
     })
-    .catch(() => {});
+    .catch((error) => {
+      if (isClosed(hub) || state.abort.signal.aborted) return;
+      logMirrorInputError(serial, error);
+    });
   return true;
 }
 
@@ -670,16 +711,13 @@ export function sendInput(serial: string, input: MirrorInput): boolean {
 
   switch (input.kind) {
     case "touch": {
-      const point = mapPoint(
-        input.x,
-        input.y,
-        input.width,
-        input.height,
-        state.deviceWidth,
-        state.deviceHeight,
-      );
       if (input.action === "down") {
-        state.touch = { downX: point.x, downY: point.y };
+        state.touch = {
+          x: input.x,
+          y: input.y,
+          width: input.width,
+          height: input.height,
+        };
         return true;
       }
       if (input.action === "move") {
@@ -689,84 +727,117 @@ export function sendInput(serial: string, input: MirrorInput): boolean {
         state.touch = undefined;
         return true;
       }
-      const touch = state.touch;
+      const down = state.touch;
       state.touch = undefined;
-      if (!touch) return true;
+      if (!down) return true;
+      const up: ActiveTouch = {
+        x: input.x,
+        y: input.y,
+        width: input.width,
+        height: input.height,
+      };
 
-      const distance = Math.hypot(point.x - touch.downX, point.y - touch.downY);
-      if (distance < TAP_SLOP_PT) {
-        return enqueueInput(hub, (transport, signal) =>
-          sendPointerActions(
+      return enqueueInput(serial, hub, async (transport, signal) => {
+        const downPoint = mapPoint(
+          down.x,
+          down.y,
+          down.width,
+          down.height,
+          state.deviceWidth,
+          state.deviceHeight,
+        );
+        const upPoint = mapPoint(
+          up.x,
+          up.y,
+          up.width,
+          up.height,
+          state.deviceWidth,
+          state.deviceHeight,
+        );
+        const distance = Math.hypot(upPoint.x - downPoint.x, upPoint.y - downPoint.y);
+        if (distance < TAP_SLOP_PT) {
+          await sendPointerActions(
             transport,
             [
-              { type: "pointerMove", duration: 0, x: point.x, y: point.y },
+              { type: "pointerMove", duration: 0, x: upPoint.x, y: upPoint.y },
               { type: "pointerDown", button: 0 },
               { type: "pointerUp", button: 0 },
             ],
             signal,
-          ),
-        );
-      }
-      if (
-        touch.downY >= state.deviceHeight - 36 &&
-        touch.downY - point.y >= 60 &&
-        Math.abs(point.x - touch.downX) < touch.downY - point.y
-      ) {
-        return enqueueInput(hub, (transport, signal) => sendHome(transport, signal));
-      }
-      if (
-        touch.downX <= 24 &&
-        point.x - touch.downX >= 60 &&
-        Math.abs(point.y - touch.downY) < point.x - touch.downX
-      ) {
-        const targetX = Math.max(point.x, Math.round(state.deviceWidth * 0.72));
-        return enqueueInput(hub, (transport, signal) =>
-          sendDrag(transport, 0, touch.downY, targetX, touch.downY, DRAG_DURATION_SECONDS, signal),
-        );
-      }
-      return enqueueInput(hub, (transport, signal) =>
-        sendSwipeActions(
+          );
+          return;
+        }
+        if (
+          downPoint.y >= state.deviceHeight - 36 &&
+          downPoint.y - upPoint.y >= 60 &&
+          Math.abs(upPoint.x - downPoint.x) < downPoint.y - upPoint.y
+        ) {
+          await sendHome(transport, signal);
+          return;
+        }
+        if (
+          downPoint.x <= 24 &&
+          upPoint.x - downPoint.x >= 60 &&
+          Math.abs(upPoint.y - downPoint.y) < upPoint.x - downPoint.x
+        ) {
+          const targetX = Math.max(upPoint.x, Math.round(state.deviceWidth * 0.72));
+          await sendDrag(
+            transport,
+            0,
+            downPoint.y,
+            targetX,
+            downPoint.y,
+            DRAG_DURATION_SECONDS,
+            signal,
+          );
+          return;
+        }
+        await sendSwipeActions(
           transport,
-          touch.downX,
-          touch.downY,
-          point.x,
-          point.y,
+          downPoint.x,
+          downPoint.y,
+          upPoint.x,
+          upPoint.y,
           SWIPE_TOUCH_MOVE_MS,
           signal,
-        ),
-      );
+        );
+      });
     }
     case "scroll": {
       if (input.hScroll === 0 && input.vScroll === 0) return true;
-      const point = mapPoint(
-        input.x,
-        input.y,
-        input.width,
-        input.height,
-        state.deviceWidth,
-        state.deviceHeight,
-      );
       if (state.pendingScroll) {
-        state.pendingScroll.x = point.x;
-        state.pendingScroll.y = point.y;
+        state.pendingScroll.x = input.x;
+        state.pendingScroll.y = input.y;
+        state.pendingScroll.width = input.width;
+        state.pendingScroll.height = input.height;
         state.pendingScroll.hScroll += input.hScroll;
         state.pendingScroll.vScroll += input.vScroll;
       } else {
         state.pendingScroll = {
-          x: point.x,
-          y: point.y,
+          x: input.x,
+          y: input.y,
+          width: input.width,
+          height: input.height,
           hScroll: input.hScroll,
           vScroll: input.vScroll,
         };
       }
       if (state.scrollScheduled) return true;
       state.scrollScheduled = true;
-      return enqueueInput(hub, async (transport, signal) => {
+      return enqueueInput(serial, hub, async (transport, signal) => {
         const scroll = state.pendingScroll;
         state.pendingScroll = undefined;
         state.scrollScheduled = false;
         if (!scroll) return;
 
+        const point = mapPoint(
+          scroll.x,
+          scroll.y,
+          scroll.width,
+          scroll.height,
+          state.deviceWidth,
+          state.deviceHeight,
+        );
         const deltaX =
           Math.abs(scroll.hScroll) < 1e-6
             ? 0
@@ -787,10 +858,10 @@ export function sendInput(serial: string, input: MirrorInput): boolean {
               );
         const maxX = Math.max(0, state.deviceWidth - 1);
         const maxY = Math.max(0, state.deviceHeight - 1);
-        const startX = clamp(Math.round(scroll.x - deltaX / 2), 0, maxX);
-        const endX = clamp(Math.round(scroll.x + deltaX / 2), 0, maxX);
-        const startY = clamp(Math.round(scroll.y - deltaY / 2), 0, maxY);
-        const endY = clamp(Math.round(scroll.y + deltaY / 2), 0, maxY);
+        const startX = clamp(Math.round(point.x - deltaX / 2), 0, maxX);
+        const endX = clamp(Math.round(point.x + deltaX / 2), 0, maxX);
+        const startY = clamp(Math.round(point.y - deltaY / 2), 0, maxY);
+        const endY = clamp(Math.round(point.y + deltaY / 2), 0, maxY);
         if (startX === endX && startY === endY) return;
         await sendSwipeActions(transport, startX, startY, endX, endY, SWIPE_SCROLL_MOVE_MS, signal);
       });
@@ -798,24 +869,24 @@ export function sendInput(serial: string, input: MirrorInput): boolean {
     case "key": {
       if (input.action !== "down") return true;
       if (input.keycode === 4) {
-        return enqueueInput(hub, (transport, signal) =>
+        return enqueueInput(serial, hub, (transport, signal) =>
           sendBack(transport, state.deviceWidth, state.deviceHeight, signal),
         );
       }
       if (input.keycode === 187) {
-        return enqueueInput(hub, (transport, signal) =>
+        return enqueueInput(serial, hub, (transport, signal) =>
           sendAppSwitcher(transport, state.deviceWidth, state.deviceHeight, signal),
         );
       }
       const hardwareAction = hardwareActionForKeycode(input.keycode);
       if (hardwareAction) {
-        return enqueueInput(hub, (transport, signal) =>
+        return enqueueInput(serial, hub, (transport, signal) =>
           sendHardwareAction(transport, hardwareAction, signal),
         );
       }
       const text = keycodeToText(input.keycode, input.meta);
       if (text !== null) {
-        return enqueueInput(hub, (transport, signal) =>
+        return enqueueInput(serial, hub, (transport, signal) =>
           sendTextInput(transport, text, false, signal),
         );
       }
@@ -824,7 +895,7 @@ export function sendInput(serial: string, input: MirrorInput): boolean {
     case "text":
     case "paste": {
       if (!input.text) return true;
-      return enqueueInput(hub, (transport, signal) =>
+      return enqueueInput(serial, hub, (transport, signal) =>
         sendTextInput(transport, input.text, true, signal),
       );
     }
@@ -1105,6 +1176,7 @@ async function connectDirectWda(
   udid: string,
   physical: boolean,
   wdaLocalPort: number,
+  forceNewSession = false,
 ): Promise<DirectWdaConnection> {
   if (isClosed(hub)) throw new Error("hub_closed");
 
@@ -1121,18 +1193,22 @@ async function connectDirectWda(
   hub.directClient = client;
 
   try {
-    const status = await client.request<Record<string, unknown>>(
-      "GET",
-      "/status",
-      undefined,
-      1_500,
-    );
-    let sessionId =
-      status.sessionId ||
-      (typeof status.value?.sessionId === "string" && status.value.sessionId
-        ? status.value.sessionId
-        : undefined);
+    let sessionId: string | undefined;
+    if (!forceNewSession) {
+      const status = await client.request<Record<string, unknown>>(
+        "GET",
+        "/status",
+        undefined,
+        1_500,
+      );
+      sessionId =
+        status.sessionId ||
+        (typeof status.value?.sessionId === "string" && status.value.sessionId
+          ? status.value.sessionId
+          : undefined);
+    }
     if (!sessionId) {
+      // [NOTE] Stale WDA sessions can still appear in GET /status; POST /session guarantees a live session ID.
       const created = await client.request<{ sessionId?: string }>(
         "POST",
         "/session",
@@ -1144,7 +1220,14 @@ async function connectDirectWda(
     }
 
     if (isClosed(hub)) throw new Error("hub_closed");
-    return { client, prefix: `/session/${encodeURIComponent(sessionId)}` };
+    const prefix = `/session/${encodeURIComponent(sessionId)}`;
+    // [NOTE] Apply mirror settings on every connect and reconnect so WDA never reverts to 10s waitForIdleTimeout stalls.
+    await client
+      .request("POST", `${prefix}/appium/settings`, { settings: WDA_MIRROR_SETTINGS }, 3_000)
+      .catch(() => {});
+
+    if (isClosed(hub)) throw new Error("hub_closed");
+    return { client, prefix };
   } catch (error) {
     if (hub.directClient === client) hub.directClient = undefined;
     client.close();
@@ -1158,36 +1241,35 @@ async function startDirectMirror(
   physical: boolean,
 ): Promise<DirectMirrorStart> {
   const ports = await ios.allocateIosPorts(udid);
-  const { client, prefix } = await connectDirectWda(hub, udid, physical, ports.wdaLocalPort);
+  let connection = await connectDirectWda(hub, udid, physical, ports.wdaLocalPort);
 
   try {
-    await client
-      .request(
-        "POST",
-        `${prefix}/appium/settings`,
-        {
-          settings: {
-            waitForIdleTimeout: 0,
-            animationCoolOffTimeout: 0,
-            mjpegServerFramerate: 60,
-            mjpegServerScreenshotQuality: 80,
-            mjpegScalingFactor: 100,
-          },
-        },
-        3_000,
-      )
-      .catch(() => {});
-
     if (isClosed(hub)) throw new Error("mirror_closed");
 
-    const size = (
-      await client.request<{ width?: number; height?: number }>(
-        "GET",
-        `${prefix}/window/size`,
-        undefined,
-        5_000,
-      )
-    ).value;
+    let size: { width?: number; height?: number };
+    try {
+      size = (
+        await connection.client.request<{ width?: number; height?: number }>(
+          "GET",
+          `${connection.prefix}/window/size`,
+          undefined,
+          5_000,
+        )
+      ).value;
+    } catch (error) {
+      if (!isStaleSessionError(error) || isClosed(hub)) throw error;
+      if (hub.directClient === connection.client) hub.directClient = undefined;
+      connection.client.close();
+      connection = await connectDirectWda(hub, udid, physical, ports.wdaLocalPort, true);
+      size = (
+        await connection.client.request<{ width?: number; height?: number }>(
+          "GET",
+          `${connection.prefix}/window/size`,
+          undefined,
+          5_000,
+        )
+      ).value;
+    }
     if (isClosed(hub)) throw new Error("mirror_closed");
 
     const deviceWidth = Math.round(size?.width ?? 0);
@@ -1196,98 +1278,183 @@ async function startDirectMirror(
       throw new Error("WDA returned invalid window dimensions.");
     }
 
-    return { client, prefix, deviceWidth, deviceHeight, ports };
+    return {
+      client: connection.client,
+      prefix: connection.prefix,
+      deviceWidth,
+      deviceHeight,
+      ports,
+    };
   } catch (error) {
-    if (hub.directClient === client) hub.directClient = undefined;
-    client.close();
+    if (hub.directClient === connection.client) hub.directClient = undefined;
+    connection.client.close();
     throw error;
   }
 }
 
-async function streamHubVideo(
+async function connectControl(
   hub: IosMirrorHub,
   udid: string,
   physical: boolean,
-  transport: MirrorTransport,
-  deviceWidth: number,
-  deviceHeight: number,
-  streamJpegSource: (startMs: number) => Promise<void>,
-  signal: AbortSignal,
-): Promise<void> {
-  if (physical && env.iosCaptureEnabled() && process.platform === "darwin") {
-    let checkedWdaAfterCaptureStart = false;
-    await iosCapture.streamH264({
-      udid,
-      signal,
-      onHeader: ({ width, height }) => {
-        if (isClosed(hub) || signal.aborted) return;
-        const meta: MetaPacket = {
-          kind: "meta",
-          codec: "h264",
-          width,
-          height,
-          deviceWidth,
-          deviceHeight,
-        };
-        hub.meta = meta;
-        broadcast(hub, meta);
-
-        if (
-          !checkedWdaAfterCaptureStart &&
-          hub.state.phase === "streaming" &&
-          hub.state.transport.kind === "direct"
-        ) {
-          checkedWdaAfterCaptureStart = true;
-          const directTransport = hub.state.transport;
-          const clientBeforeProbe = directTransport.client;
-          void (async () => {
-            try {
-              const reachable = await wdaRunner.probe(
-                udid,
-                true,
-                directTransport.wdaLocalPort,
-                500,
-              );
-              if (
-                reachable ||
-                isClosed(hub) ||
-                signal.aborted ||
-                directTransport.client !== clientBeforeProbe
-              ) {
-                return;
-              }
-              const fresh = await directTransport.reconnect();
-              if (isClosed(hub) || signal.aborted) return;
-              directTransport.client = fresh.client;
-              directTransport.prefix = fresh.prefix;
-            } catch {}
-          })();
+  abort: AbortController,
+): Promise<ReadyControl> {
+  let direct: DirectMirrorStart | undefined;
+  if (env.iosDirectEnabled()) {
+    try {
+      direct = await startDirectMirror(hub, udid, physical);
+    } catch {
+      if (isClosed(hub) || abort.signal.aborted) throw new Error("hub_closed");
+      if (env.iosAutostartEnabled()) {
+        try {
+          const ports = await ios.allocateIosPorts(udid);
+          const started = await wdaRunner.ensureRunning(udid, physical, ports, {
+            signal: abort.signal,
+          });
+          if (isClosed(hub) || abort.signal.aborted) throw new Error("hub_closed");
+          if (started) {
+            direct = await startDirectMirror(hub, udid, physical);
+          }
+        } catch {
+          if (isClosed(hub) || abort.signal.aborted) throw new Error("hub_closed");
         }
-      },
-      onPacket: (packet) => emitH264Frame(hub, packet),
-    });
-    if (isClosed(hub) || signal.aborted) return;
-    hub.configFrame = undefined;
-    hub.keyframe = undefined;
-    hub.tailFrames = [];
+      }
+    }
   }
 
-  const meta: MetaPacket = {
-    kind: "meta",
-    codec: "jpeg",
-    width: deviceWidth,
-    height: deviceHeight,
+  if (direct) {
+    if (isClosed(hub) || abort.signal.aborted) throw new Error("hub_closed");
+    const directStart = direct;
+    let reconnectInFlight:
+      | { promise: Promise<DirectWdaConnection>; forceNewSession: boolean }
+      | undefined;
+    const transport: MirrorTransport = {
+      kind: "direct",
+      client: directStart.client,
+      prefix: directStart.prefix,
+      wdaLocalPort: directStart.ports.wdaLocalPort,
+      reconnect: (forceNewSession = false) => {
+        if (isClosed(hub) || abort.signal.aborted) {
+          return Promise.reject(new Error("hub_closed"));
+        }
+        if (reconnectInFlight && (!forceNewSession || reconnectInFlight.forceNewSession)) {
+          return reconnectInFlight.promise;
+        }
+        const priorReconnect = reconnectInFlight?.promise;
+        const promise = (async () => {
+          if (priorReconnect) await priorReconnect.catch(() => {});
+          if (isClosed(hub) || abort.signal.aborted) throw new Error("hub_closed");
+          const previousClient = hub.directClient;
+          hub.directClient = undefined;
+          previousClient?.close();
+          try {
+            return await connectDirectWda(
+              hub,
+              udid,
+              physical,
+              directStart.ports.wdaLocalPort,
+              forceNewSession,
+            );
+          } catch (error) {
+            if (isClosed(hub) || abort.signal.aborted || !env.iosAutostartEnabled()) {
+              throw error;
+            }
+            const started = await wdaRunner.ensureRunning(udid, physical, directStart.ports, {
+              signal: abort.signal,
+            });
+            if (isClosed(hub) || abort.signal.aborted) {
+              throw new Error("hub_closed");
+            }
+            if (!started) {
+              throw error;
+            }
+            return connectDirectWda(
+              hub,
+              udid,
+              physical,
+              directStart.ports.wdaLocalPort,
+              forceNewSession,
+            );
+          }
+        })().finally(() => {
+          if (reconnectInFlight?.promise === promise) {
+            reconnectInFlight = undefined;
+          }
+        });
+        reconnectInFlight = { promise, forceNewSession };
+        return promise;
+      },
+    };
+    return {
+      transport,
+      deviceWidth: directStart.deviceWidth,
+      deviceHeight: directStart.deviceHeight,
+      streamJpegSource: (startMs) =>
+        streamDirectMjpeg(
+          hub,
+          udid,
+          physical,
+          directStart.ports.mjpegServerPort,
+          startMs,
+          abort.signal,
+        ),
+    };
+  }
+
+  const base = env.appiumUrl();
+  const capabilities = await ios.buildIosCapabilities(udid, physical);
+  if (isClosed(hub) || abort.signal.aborted) throw new Error("hub_closed");
+
+  const session = await appiumRequest<{
+    sessionId?: string;
+    capabilities?: Record<string, unknown>;
+  }>(
+    `${base}/session`,
+    "POST",
+    { capabilities: { alwaysMatch: capabilities } },
+    300_000,
+    abort.signal,
+  );
+  if (!session?.sessionId) {
+    throw new Error("Appium returned no session ID.");
+  }
+
+  const endpoint = `${base}/session/${encodeURIComponent(session.sessionId)}`;
+  hub.endpoint = endpoint;
+  if (isClosed(hub) || abort.signal.aborted) {
+    deleteSessionOnce(hub);
+    throw new Error("hub_closed");
+  }
+
+  const rect = await appiumRequest<{ width: number; height: number }>(
+    `${endpoint}/window/rect`,
+    "GET",
+    undefined,
+    15_000,
+    abort.signal,
+  );
+  if (isClosed(hub) || abort.signal.aborted) throw new Error("hub_closed");
+
+  const deviceWidth = Math.round(rect?.width ?? 0);
+  const deviceHeight = Math.round(rect?.height ?? 0);
+  if (deviceWidth <= 0 || deviceHeight <= 0) {
+    throw new Error("Appium returned invalid window dimensions.");
+  }
+
+  const mjpegPort = Number(
+    session.capabilities?.mjpegServerPort ??
+      session.capabilities?.["appium:mjpegServerPort"] ??
+      capabilities["appium:mjpegServerPort"],
+  );
+  return {
+    transport: { kind: "appium", endpoint },
     deviceWidth,
     deviceHeight,
+    streamJpegSource: async (startMs) => {
+      if (Number.isInteger(mjpegPort) && mjpegPort > 0) {
+        await streamMjpeg(hub, mjpegPort, startMs, abort.signal);
+      }
+    },
   };
-  hub.meta = meta;
-  broadcast(hub, meta);
-
-  const startMs = performance.now();
-  await streamJpegSource(startMs);
-  if (!isClosed(hub) && !signal.aborted) {
-    await pollScreenshots(hub, transport, startMs, signal);
-  }
 }
 
 async function runHub(serial: string, hub: IosMirrorHub): Promise<void> {
@@ -1301,178 +1468,132 @@ async function runHub(serial: string, hub: IosMirrorHub): Promise<void> {
     }
 
     const physical = target.kind === "usb";
+    let controlReady: Promise<ReadyControl> | undefined;
+    let streamingState: StreamingState | undefined;
 
-    let direct: DirectMirrorStart | undefined;
-    if (env.iosDirectEnabled()) {
-      try {
-        direct = await startDirectMirror(hub, target.udid, physical);
-      } catch {
-        if (isClosed(hub) || abort.signal.aborted) return;
-        if (env.iosAutostartEnabled()) {
-          try {
-            const ports = await ios.allocateIosPorts(target.udid);
-            const started = await wdaRunner.ensureRunning(target.udid, physical, ports, {
-              signal: abort.signal,
-            });
-            if (isClosed(hub) || abort.signal.aborted) return;
-            if (started) {
-              direct = await startDirectMirror(hub, target.udid, physical);
-            }
-          } catch {
-            if (isClosed(hub) || abort.signal.aborted) return;
+    if (physical && env.iosCaptureEnabled() && process.platform === "darwin") {
+      let h264Active = true;
+      // [NOTE] Start CoreMediaIO capture before connecting WDA so USB descriptor switching never invalidates a live WDA tunnel.
+      await iosCapture.streamH264({
+        udid: target.udid,
+        signal: abort.signal,
+        onHeader: ({ width, height }) => {
+          if (isClosed(hub) || abort.signal.aborted) return;
+          if (!streamingState) {
+            const estimatedWidth = Math.max(1, Math.round(width / 2));
+            const estimatedHeight = Math.max(1, Math.round(height / 2));
+            const pendingControl = connectControl(hub, target.udid, physical, abort);
+            controlReady = pendingControl;
+            const nextState: StreamingState = {
+              phase: "streaming",
+              abort,
+              getTransport: async () => {
+                const control = await pendingControl;
+                nextState.deviceWidth = control.deviceWidth;
+                nextState.deviceHeight = control.deviceHeight;
+                return control.transport;
+              },
+              deviceWidth: estimatedWidth,
+              deviceHeight: estimatedHeight,
+              scrollScheduled: false,
+              inputChain: Promise.resolve(),
+            };
+            streamingState = nextState;
+            hub.state = nextState;
+
+            const meta: MetaPacket = {
+              kind: "meta",
+              codec: "h264",
+              width,
+              height,
+              deviceWidth: estimatedWidth,
+              deviceHeight: estimatedHeight,
+            };
+            hub.meta = meta;
+            broadcast(hub, meta);
+
+            void pendingControl
+              .then((control) => {
+                if (hub.state !== nextState || abort.signal.aborted) return;
+                const dimensionsChanged =
+                  nextState.deviceWidth !== control.deviceWidth ||
+                  nextState.deviceHeight !== control.deviceHeight;
+                nextState.deviceWidth = control.deviceWidth;
+                nextState.deviceHeight = control.deviceHeight;
+                if (dimensionsChanged && hub.meta?.codec === "h264") {
+                  const updatedMeta: MetaPacket = {
+                    ...hub.meta,
+                    deviceWidth: control.deviceWidth,
+                    deviceHeight: control.deviceHeight,
+                  };
+                  hub.meta = updatedMeta;
+                  broadcast(hub, updatedMeta);
+                }
+              })
+              .catch((error) => {
+                if (!h264Active || isClosed(hub) || abort.signal.aborted) return;
+                logMirrorInputError(serial, error);
+              });
+            return;
           }
-        }
-      }
+
+          const meta: MetaPacket = {
+            kind: "meta",
+            codec: "h264",
+            width,
+            height,
+            deviceWidth: streamingState.deviceWidth,
+            deviceHeight: streamingState.deviceHeight,
+          };
+          hub.meta = meta;
+          broadcast(hub, meta);
+        },
+        onPacket: (packet) => emitH264Frame(hub, packet),
+      });
+      h264Active = false;
+      if (isClosed(hub) || abort.signal.aborted) return;
+      hub.configFrame = undefined;
+      hub.keyframe = undefined;
+      hub.tailFrames = [];
     }
 
-    if (direct) {
-      if (isClosed(hub)) return;
-      const directStart = direct;
-      let reconnectInFlight: Promise<DirectWdaConnection> | undefined;
-      const transport: MirrorTransport = {
-        kind: "direct",
-        client: directStart.client,
-        prefix: directStart.prefix,
-        wdaLocalPort: directStart.ports.wdaLocalPort,
-        reconnect: () => {
-          if (isClosed(hub) || abort.signal.aborted) {
-            return Promise.reject(new Error("hub_closed"));
-          }
-          if (!reconnectInFlight) {
-            reconnectInFlight = (async () => {
-              const previousClient = hub.directClient;
-              hub.directClient = undefined;
-              previousClient?.close();
-              try {
-                return await connectDirectWda(
-                  hub,
-                  target.udid,
-                  physical,
-                  directStart.ports.wdaLocalPort,
-                );
-              } catch (error) {
-                if (isClosed(hub) || abort.signal.aborted || !env.iosAutostartEnabled()) {
-                  throw error;
-                }
-                // [NOTE] macOS CoreMediaIO USB video activation re-enumerates USB and can drop an existing WDA tunnel, so reconnect auto-restarts WDA when needed.
-                const started = await wdaRunner.ensureRunning(
-                  target.udid,
-                  physical,
-                  directStart.ports,
-                  { signal: abort.signal },
-                );
-                if (isClosed(hub) || abort.signal.aborted) {
-                  throw new Error("hub_closed");
-                }
-                if (!started) {
-                  throw error;
-                }
-                return connectDirectWda(hub, target.udid, physical, directStart.ports.wdaLocalPort);
-              }
-            })().finally(() => {
-              reconnectInFlight = undefined;
-            });
-          }
-          return reconnectInFlight;
-        },
-      };
-      hub.state = {
+    const control = controlReady
+      ? await controlReady
+      : await connectControl(hub, target.udid, physical, abort);
+    if (isClosed(hub) || abort.signal.aborted) return;
+
+    if (!streamingState) {
+      streamingState = {
         phase: "streaming",
         abort,
-        transport,
-        deviceWidth: directStart.deviceWidth,
-        deviceHeight: directStart.deviceHeight,
+        getTransport: () => Promise.resolve(control.transport),
+        deviceWidth: control.deviceWidth,
+        deviceHeight: control.deviceHeight,
         scrollScheduled: false,
         inputChain: Promise.resolve(),
       };
-      await streamHubVideo(
-        hub,
-        target.udid,
-        physical,
-        transport,
-        directStart.deviceWidth,
-        directStart.deviceHeight,
-        (startMs) =>
-          streamDirectMjpeg(
-            hub,
-            target.udid,
-            physical,
-            directStart.ports.mjpegServerPort,
-            startMs,
-            abort.signal,
-          ),
-        abort.signal,
-      );
-      return;
+      hub.state = streamingState;
+    } else {
+      streamingState.deviceWidth = control.deviceWidth;
+      streamingState.deviceHeight = control.deviceHeight;
     }
 
-    const base = env.appiumUrl();
-    const capabilities = await ios.buildIosCapabilities(target.udid, physical);
-    if (isClosed(hub)) return;
-
-    const session = await appiumRequest<{
-      sessionId?: string;
-      capabilities?: Record<string, unknown>;
-    }>(
-      `${base}/session`,
-      "POST",
-      { capabilities: { alwaysMatch: capabilities } },
-      300_000,
-      abort.signal,
-    );
-    if (!session?.sessionId) {
-      throw new Error("Appium returned no session ID.");
-    }
-
-    const endpoint = `${base}/session/${encodeURIComponent(session.sessionId)}`;
-    hub.endpoint = endpoint;
-    if (isClosed(hub)) return;
-
-    const rect = await appiumRequest<{ width: number; height: number }>(
-      `${endpoint}/window/rect`,
-      "GET",
-      undefined,
-      15_000,
-      abort.signal,
-    );
-    if (isClosed(hub)) return;
-
-    const deviceWidth = Math.round(rect?.width ?? 0);
-    const deviceHeight = Math.round(rect?.height ?? 0);
-    if (deviceWidth <= 0 || deviceHeight <= 0) {
-      throw new Error("Appium returned invalid window dimensions.");
-    }
-
-    const transport: MirrorTransport = { kind: "appium", endpoint };
-    hub.state = {
-      phase: "streaming",
-      abort,
-      transport,
-      deviceWidth,
-      deviceHeight,
-      scrollScheduled: false,
-      inputChain: Promise.resolve(),
+    const meta: MetaPacket = {
+      kind: "meta",
+      codec: "jpeg",
+      width: control.deviceWidth,
+      height: control.deviceHeight,
+      deviceWidth: control.deviceWidth,
+      deviceHeight: control.deviceHeight,
     };
+    hub.meta = meta;
+    broadcast(hub, meta);
 
-    const mjpegPort = Number(
-      session.capabilities?.mjpegServerPort ??
-        session.capabilities?.["appium:mjpegServerPort"] ??
-        capabilities["appium:mjpegServerPort"],
-    );
-    await streamHubVideo(
-      hub,
-      target.udid,
-      physical,
-      transport,
-      deviceWidth,
-      deviceHeight,
-      async (startMs) => {
-        if (Number.isInteger(mjpegPort) && mjpegPort > 0) {
-          await streamMjpeg(hub, mjpegPort, startMs, abort.signal);
-        }
-      },
-      abort.signal,
-    );
+    const startMs = performance.now();
+    await control.streamJpegSource(startMs);
+    if (!isClosed(hub) && !abort.signal.aborted) {
+      await pollScreenshots(hub, control.transport, startMs, abort.signal);
+    }
   } catch (error) {
     if (isClosed(hub)) return;
     broadcast(hub, {

@@ -1567,7 +1567,7 @@ test("direct usbmuxd mirror reconnect auto-restarts WDA via wdaRunner.ensureRunn
   }
 });
 
-test("USB H.264 capture start proactively recovers WDA in the background when CoreMediaIO drops the tunnel", async () => {
+test("USB H.264 capture starts before WDA and auto-starts WDA in the background on header", async () => {
   if (process.platform !== "darwin") return;
 
   const udid = "00008110-00123456789000A1";
@@ -1603,9 +1603,8 @@ test("USB H.264 capture start proactively recovers WDA in the background when Co
 
   let releaseCapture: ((value: boolean) => void) | undefined;
   const streamSpy = spyOn(iosCapture, "streamH264").mockImplementation(async (options) => {
-    // CoreMediaIO USB descriptor switch drops the existing WDA tunnel right as video starts.
+    // CoreMediaIO starts first while WDA is not yet running on the USB device.
     mockMux.setWdaReachable(false);
-    mockMux.closeWdaSockets();
     options.onHeader({ width: 828, height: 1792 });
     return new Promise<boolean>((resolve) => {
       releaseCapture = resolve;
@@ -1617,11 +1616,11 @@ test("USB H.264 capture start proactively recovers WDA in the background when Co
     const viewer: MirrorEvent[] = [];
     const unsubscribe = iosMirror.subscribe(serial, (event) => viewer.push(event));
 
-    // Wait for H.264 meta and background WDA recovery without sending any user input yet.
+    // Wait for H.264 meta and background WDA autostart without sending any user input yet.
     await waitFor(() => viewer.some((event) => event.kind === "meta" && event.codec === "h264"));
-    await waitFor(() => ensureCount === 1 && statusCount >= 2);
+    await waitFor(() => ensureCount === 1 && statusCount === 1);
 
-    // Subsequent touch input uses the proactively recovered WDA session with zero extra restarts.
+    // Subsequent touch input uses the background-started WDA session with zero extra restarts.
     iosMirror.sendInput(serial, {
       kind: "touch",
       action: "down",
@@ -1640,11 +1639,12 @@ test("USB H.264 capture start proactively recovers WDA in the background when Co
     });
     await waitFor(() =>
       mockMux.wdaCalls.some(
-        (call) => call.method === "POST" && call.path === "/session/direct-h264-recover-2/actions",
+        (call) => call.method === "POST" && call.path === "/session/direct-h264-recover-1/actions",
       ),
     );
 
     expect(ensureCount).toBe(1);
+    expect(statusCount).toBe(1);
     expect(iosMirror.activeCount()).toBe(1);
     expect(viewer.some((event) => event.kind === "error" || event.kind === "closed")).toBe(false);
 
@@ -1653,6 +1653,322 @@ test("USB H.264 capture start proactively recovers WDA in the background when Co
     releaseCapture?.(false);
     streamSpy.mockRestore();
     ensureSpy.mockRestore();
+    iosMirror.stopAll();
+    await mockMux.stop();
+  }
+});
+
+test("directRequest recovers from HTTP 404 invalid session id by forcing POST /session, re-applying settings, and retrying input", async () => {
+  const udid = "00008110-00123456789000A2";
+  const serial = `ios:${udid}`;
+  const { mjpegServerPort } = await ios.allocateIosPorts(udid);
+  const socketPath = join(cacheDir, "usbmuxd-stale-session");
+
+  delete process.env.AGENT_PHONE_APPIUM_URL;
+  process.env.AGENT_PHONE_USBMUX_SOCKET = socketPath;
+
+  let mjpegClient: Socket | undefined;
+  const mjpegServerSocket = createServer((connection) => {
+    mjpegClient = connection;
+    connection.once("data", () => {
+      connection.write(
+        Buffer.concat([
+          Buffer.from(
+            "HTTP/1.1 200 OK\r\nContent-Type: multipart/x-mixed-replace; boundary=BoundaryString\r\n\r\n",
+          ),
+          Buffer.from(mjpegPart(JPEG_FRAME_1)),
+        ]),
+      );
+    });
+  });
+  await new Promise<void>((resolve) => mjpegServerSocket.listen(0, "127.0.0.1", resolve));
+  const mjpegAddress = mjpegServerSocket.address();
+  if (!mjpegAddress || typeof mjpegAddress === "string") throw new Error("unexpected address");
+
+  let activeSessionId = "stale-session-1";
+  let sessionCreateCount = 0;
+  let statusCalls = 0;
+  let forceUnrecoverableActionError = false;
+  const mockMux = await startMockUsbmuxMirror(
+    socketPath,
+    udid,
+    (call) => {
+      if (call.method === "GET" && call.path === "/status") {
+        statusCalls += 1;
+        // Simulate WDA still reporting the stale session ID on /status.
+        return { sessionId: "stale-session-1", value: { ready: true } };
+      }
+      if (call.method === "POST" && call.path === "/session") {
+        sessionCreateCount += 1;
+        activeSessionId = `fresh-session-${sessionCreateCount}`;
+        return { sessionId: activeSessionId, value: { sessionId: activeSessionId } };
+      }
+      if (call.path === `/session/${activeSessionId}/window/size`) {
+        return { value: { width: 414, height: 896 } };
+      }
+      if (call.path === `/session/${activeSessionId}/appium/settings`) {
+        return { value: {} };
+      }
+      if (call.path === "/session/stale-session-1/actions") {
+        return {
+          status: 404,
+          value: { error: "invalid session id", message: "Session does not exist" },
+        };
+      }
+      if (call.path === `/session/${activeSessionId}/actions`) {
+        if (forceUnrecoverableActionError) {
+          return {
+            status: 500,
+            value: { error: "unknown error", message: "Simulated WDA failure" },
+          };
+        }
+        return { value: null };
+      }
+      if (call.path === `/session/${activeSessionId}/element/active`) {
+        return {
+          status: 404,
+          value: { error: "no such element", message: "no active element" },
+        };
+      }
+      return { value: null };
+    },
+    { [mjpegServerPort]: mjpegAddress.port },
+  );
+
+  const stderrLines: string[] = [];
+  const stderrSpy = spyOn(process.stderr, "write").mockImplementation(((chunk: unknown) => {
+    stderrLines.push(String(chunk));
+    return true;
+  }) as typeof process.stderr.write);
+
+  try {
+    const viewer: MirrorEvent[] = [];
+    const unsubscribe = iosMirror.subscribe(serial, (event) => viewer.push(event));
+    await waitFor(() => viewer.length >= 2);
+    expect(statusCalls).toBe(1);
+
+    // Send a tap against stale-session-1; WDA returns HTTP 404 invalid session id.
+    iosMirror.sendInput(serial, {
+      kind: "touch",
+      action: "down",
+      x: 207,
+      y: 448,
+      width: 414,
+      height: 896,
+    });
+    iosMirror.sendInput(serial, {
+      kind: "touch",
+      action: "up",
+      x: 207,
+      y: 448,
+      width: 414,
+      height: 896,
+    });
+
+    await waitFor(() =>
+      mockMux.wdaCalls.some(
+        (call) => call.method === "POST" && call.path === "/session/fresh-session-1/actions",
+      ),
+    );
+
+    // Reconnect bypassed /status (still 1 call), created a fresh session via POST /session, and re-applied mirror settings.
+    expect(statusCalls).toBe(1);
+    expect(sessionCreateCount).toBe(1);
+    const freshSettingsCall = mockMux.wdaCalls.find(
+      (call) => call.method === "POST" && call.path === "/session/fresh-session-1/appium/settings",
+    );
+    expect(freshSettingsCall?.body).toEqual({
+      settings: {
+        waitForIdleTimeout: 0,
+        animationCoolOffTimeout: 0,
+        mjpegServerFramerate: 60,
+        mjpegServerScreenshotQuality: 80,
+        mjpegScalingFactor: 100,
+      },
+    });
+
+    // Verify 404 no such element does NOT trigger a stale-session reconnect.
+    iosMirror.sendInput(serial, { kind: "paste", text: "Check active element" });
+    await waitFor(() =>
+      mockMux.wdaCalls.some(
+        (call) =>
+          call.method === "POST" && call.path === "/session/fresh-session-1/wda/setPasteboard",
+      ),
+    );
+    expect(sessionCreateCount).toBe(1);
+
+    // Verify non-recoverable input errors log structured JSON to stderr instead of failing silently.
+    forceUnrecoverableActionError = true;
+    iosMirror.sendInput(serial, {
+      kind: "touch",
+      action: "down",
+      x: 100,
+      y: 100,
+      width: 414,
+      height: 896,
+    });
+    iosMirror.sendInput(serial, {
+      kind: "touch",
+      action: "up",
+      x: 100,
+      y: 100,
+      width: 414,
+      height: 896,
+    });
+    await waitFor(() => stderrLines.some((line) => line.includes("ios.mirror.input.failed")));
+    const logged = JSON.parse(
+      stderrLines.find((line) => line.includes("ios.mirror.input.failed")) ?? "{}",
+    ) as Record<string, unknown>;
+    expect(logged).toEqual({
+      event: "ios.mirror.input.failed",
+      serial,
+      error: "Simulated WDA failure",
+    });
+
+    unsubscribe();
+  } finally {
+    stderrSpy.mockRestore();
+    iosMirror.stopAll();
+    mjpegClient?.destroy();
+    await mockMux.stop();
+    await new Promise<void>((resolve) => mjpegServerSocket.close(() => resolve()));
+  }
+});
+
+test("macOS USB H.264 capture starts before WDA, streams immediately, and queues early touches until /window/size resolves", async () => {
+  if (process.platform !== "darwin") return;
+
+  const udid = "00008110-00123456789000A3";
+  const serial = `ios:${udid}`;
+  const socketPath = join(cacheDir, "usbmuxd-h264-order");
+
+  delete process.env.AGENT_PHONE_APPIUM_URL;
+  process.env.AGENT_PHONE_USBMUX_SOCKET = socketPath;
+  process.env.AGENT_PHONE_IOS_CAPTURE = "1";
+
+  const order: string[] = [];
+  let releaseWindowSize: (() => void) | undefined;
+  const windowSizeGate = new Promise<void>((resolve) => {
+    releaseWindowSize = resolve;
+  });
+  let notifyWindowSizeRequested: (() => void) | undefined;
+  const windowSizeRequested = new Promise<void>((resolve) => {
+    notifyWindowSizeRequested = resolve;
+  });
+
+  const mockMux = await startMockUsbmuxMirror(socketPath, udid, async (call) => {
+    if (call.method === "GET" && call.path === "/status") {
+      order.push("wda.status");
+      return { sessionId: "direct-order-1", value: { ready: true } };
+    }
+    if (call.path === "/session/direct-order-1/appium/settings") {
+      return { value: {} };
+    }
+    if (call.path === "/session/direct-order-1/window/size") {
+      notifyWindowSizeRequested?.();
+      await windowSizeGate;
+      // 3x iPhone (1179x2556 pixels -> 393x852 logical points, differing from initial /2 estimate 590x1278).
+      return { value: { width: 393, height: 852 } };
+    }
+    return { value: null };
+  });
+
+  let releaseCapture: ((value: boolean) => void) | undefined;
+  const streamSpy = spyOn(iosCapture, "streamH264").mockImplementation(async (options) => {
+    order.push("capture.start");
+    expect(mockMux.connectPorts).toEqual([]);
+    options.onHeader({ width: 1179, height: 2556 });
+    const header = new Uint8Array(12);
+    const view = new DataView(header.buffer);
+    view.setBigUint64(0, PACKET_FLAG_KEY_FRAME, false);
+    view.setUint32(8, 2, false);
+    options.onPacket({
+      kind: "frame",
+      header,
+      payload: new Uint8Array([0x00, 0x65]),
+      config: false,
+      keyframe: true,
+    });
+    return new Promise<boolean>((resolve) => {
+      releaseCapture = resolve;
+      options.signal.addEventListener("abort", () => resolve(true), { once: true });
+    });
+  });
+
+  try {
+    const viewer: MirrorEvent[] = [];
+    const unsubscribe = iosMirror.subscribe(serial, (event) => viewer.push(event));
+
+    // H.264 meta and first frame stream immediately while WDA /window/size is still blocked.
+    await waitFor(() => viewer.length >= 2);
+    expect(viewer[0]).toEqual({
+      kind: "meta",
+      codec: "h264",
+      width: 1179,
+      height: 2556,
+      deviceWidth: 590,
+      deviceHeight: 1278,
+    });
+    expect(viewer[1]?.kind).toBe("frame");
+
+    await windowSizeRequested;
+    expect(order).toEqual(["capture.start", "wda.status"]);
+
+    // Send a center tap while WDA is still finishing startup (before /window/size resolves).
+    expect(
+      iosMirror.sendInput(serial, {
+        kind: "touch",
+        action: "down",
+        x: 590,
+        y: 1278,
+        width: 1179,
+        height: 2556,
+      }),
+    ).toBe(true);
+    expect(
+      iosMirror.sendInput(serial, {
+        kind: "touch",
+        action: "up",
+        x: 590,
+        y: 1278,
+        width: 1179,
+        height: 2556,
+      }),
+    ).toBe(true);
+
+    // Unblock WDA startup: viewer receives updated logical dimensions and queued tap uses exact 393x852 points.
+    releaseWindowSize?.();
+    await waitFor(
+      () =>
+        mockMux.wdaCalls.some(
+          (call) => call.method === "POST" && call.path === "/session/direct-order-1/actions",
+        ) &&
+        viewer.some(
+          (event) =>
+            event.kind === "meta" &&
+            event.codec === "h264" &&
+            event.deviceWidth === 393 &&
+            event.deviceHeight === 852,
+        ),
+    );
+
+    const tapCall = mockMux.wdaCalls.find(
+      (call) => call.method === "POST" && call.path === "/session/direct-order-1/actions",
+    );
+    const tapActions = (
+      tapCall?.body.actions as { actions: Record<string, unknown>[] }[] | undefined
+    )?.[0]?.actions;
+    expect(tapActions).toEqual([
+      { type: "pointerMove", duration: 0, x: 197, y: 426 },
+      { type: "pointerDown", button: 0 },
+      { type: "pointerUp", button: 0 },
+    ]);
+
+    unsubscribe();
+  } finally {
+    releaseWindowSize?.();
+    releaseCapture?.(false);
+    streamSpy.mockRestore();
     iosMirror.stopAll();
     await mockMux.stop();
   }
