@@ -1,14 +1,20 @@
 import { join } from "node:path";
 import type { ServerWebSocket } from "bun";
-import { listDevices } from "./android";
+import { listAllDevices, parseDeviceTarget } from "./devices";
+import * as iosMirror from "./ios-mirror";
 import * as mirror from "./mirror";
 import { Store } from "./store";
 import type { MirrorEvent, MirrorInput, WatchHandle, WatchOptions } from "./types";
+
+function mirrorFor(serial: string) {
+  return parseDeviceTarget(serial).platform === "ios" ? iosMirror : mirror;
+}
 
 const WEB_DIR = join(import.meta.dir, "..", "web");
 const LEASE_CACHE_MS = 500;
 const POLL_INTERVAL_MS = 2_000;
 const MAX_PASTE_CHARS = 5_000;
+const MAX_WS_BUFFERED_BYTES = 256 * 1024;
 const textEncoder = new TextEncoder();
 
 function logError(event: string, error: unknown, extra: Record<string, unknown> = {}): void {
@@ -131,7 +137,7 @@ function parseControlInput(msg: Record<string, unknown>): MirrorInput | null {
 export function startWatchServer(options: WatchOptions = {}): WatchHandle {
   const host = options.host ?? "127.0.0.1";
   const port = options.port ?? 8039;
-  const discover = options.listDevices ?? listDevices;
+  const discover = options.listDevices ?? listAllDevices;
   const store = new Store();
   const sockets = new Set<ServerWebSocket<WatchSession>>();
 
@@ -141,7 +147,7 @@ export function startWatchServer(options: WatchOptions = {}): WatchHandle {
       const held = ws.data.activeTouches.get(serial);
       if (held) {
         ws.data.activeTouches.delete(serial);
-        mirror.sendInput(serial, { kind: "touch", action: "cancel", ...held });
+        mirrorFor(serial).sendInput(serial, { kind: "touch", action: "cancel", ...held });
       }
     }
   }
@@ -186,7 +192,7 @@ export function startWatchServer(options: WatchOptions = {}): WatchHandle {
         const held = ws.data.activeTouches.get(serial);
         if (held) {
           ws.data.activeTouches.delete(serial);
-          mirror.sendInput(serial, { kind: "touch", action: "cancel", ...held });
+          mirrorFor(serial).sendInput(serial, { kind: "touch", action: "cancel", ...held });
         }
         sendJson(ws, {
           type: "control.error",
@@ -210,14 +216,14 @@ export function startWatchServer(options: WatchOptions = {}): WatchHandle {
       }
     }
 
-    if (!mirror.sendInput(serial, input)) {
+    if (!mirrorFor(serial).sendInput(serial, input)) {
       sendJson(ws, { type: "control.error", serial, error: "mirror_not_streaming" });
     }
   }
 
   function startWatch(ws: ServerWebSocket<WatchSession>, serial: string): void {
     if (ws.data.watches.has(serial)) return;
-    const unsubscribe = mirror.subscribe(serial, (event: MirrorEvent) => {
+    const unsubscribe = mirrorFor(serial).subscribe(serial, (event: MirrorEvent) => {
       if (ws.data.closed) return;
       if (event.kind === "meta") {
         sendJson(ws, {
@@ -230,6 +236,10 @@ export function startWatchServer(options: WatchOptions = {}): WatchHandle {
           deviceHeight: event.deviceHeight,
         });
       } else if (event.kind === "frame") {
+        // [NOTE] Skip delta frames when socket backpressure builds so slow or backgrounded tabs snap back to live on the next keyframe.
+        if (!event.config && !event.keyframe && ws.getBufferedAmount() > MAX_WS_BUFFERED_BYTES) {
+          return;
+        }
         try {
           ws.sendBinary(frameVideoPacket(serial, event.header, event.payload));
         } catch {}
@@ -405,7 +415,7 @@ export function startWatchServer(options: WatchOptions = {}): WatchHandle {
         ws.data.closed = true;
         sockets.delete(ws);
         for (const [serial, held] of ws.data.activeTouches.entries()) {
-          mirror.sendInput(serial, { kind: "touch", action: "up", ...held });
+          mirrorFor(serial).sendInput(serial, { kind: "touch", action: "up", ...held });
         }
         ws.data.activeTouches.clear();
         ws.data.leaseValidUntil.clear();
@@ -430,6 +440,7 @@ export function startWatchServer(options: WatchOptions = {}): WatchHandle {
       }
       sockets.clear();
       mirror.stopAll();
+      iosMirror.stopAll();
       server.stop(true);
       store.close();
     },

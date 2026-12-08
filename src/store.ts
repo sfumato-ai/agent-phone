@@ -4,14 +4,17 @@ import { hostname, userInfo } from "node:os";
 import { join } from "node:path";
 import { RedisClient } from "bun";
 import * as env from "./env";
-import type { DeviceInfo } from "./types";
+import type { DeviceInfo, DeviceKind, Platform } from "./types";
 
 type Lease = { owner: string; task: string; since: number; until: number };
 type Routine = { steps: string[][]; commands: string[][] };
 type Seen = {
   model: string;
+  platform?: Platform;
+  kind?: DeviceKind;
   name?: string;
   android?: string;
+  osVersion?: string;
   battery?: number | null;
   tempC?: number | null;
   problem?: string | null;
@@ -212,13 +215,33 @@ export class Store {
     const live = new Map(devices.map((device) => [device.serial, device]));
     if (devices.length) {
       const fields = devices.flatMap((device) => {
-        const prior: Partial<Seen> = existing[device.serial]
-          ? JSON.parse(existing[device.serial]!)
-          : {};
+        const rawPrior = existing[device.serial];
+        const prior: Partial<Seen> = rawPrior ? JSON.parse(rawPrior) : {};
+        const platform: Platform =
+          device.platform ??
+          prior.platform ??
+          (device.serial.startsWith("ios:") || device.serial.startsWith("ios-sim:")
+            ? "ios"
+            : "android");
+        const kind: DeviceKind =
+          device.kind ??
+          prior.kind ??
+          (device.serial.startsWith("ios-sim:")
+            ? "simulator"
+            : device.serial.startsWith("ios:")
+              ? "usb"
+              : device.serial.startsWith("emulator-")
+                ? "emulator"
+                : "usb");
+        const osVersion =
+          device.osVersion || device.android || prior.osVersion || prior.android || "";
         const record: Seen = {
           model: device.model || prior.model || "",
+          platform,
+          kind,
           name: device.name || prior.name || "",
           android: device.android || prior.android || "",
+          osVersion,
           battery: device.battery ?? null,
           tempC: device.tempC ?? null,
           problem:
@@ -244,7 +267,8 @@ export class Store {
         )
       : [];
     const phones = serials.map((serial, index) => {
-      const info: Seen = JSON.parse(seen[serial]!);
+      const rawSeen = seen[serial];
+      const info: Seen = rawSeen ? JSON.parse(rawSeen) : { model: "", lastSeen: now };
       const current = live.get(serial);
       const state = current?.state ?? "disconnected";
       const problem = current
@@ -254,12 +278,25 @@ export class Store {
             ? null
             : state
         : "disconnected";
-      const lease: Lease | null = leases[index] ? JSON.parse(leases[index]!) : null;
+      const rawLease = leases[index];
+      const lease: Lease | null = rawLease ? JSON.parse(rawLease) : null;
+      const platform: Platform = info.platform ?? "android";
+      const kind: DeviceKind | undefined =
+        info.kind ??
+        (platform === "android"
+          ? serial.startsWith("emulator-")
+            ? "emulator"
+            : "usb"
+          : undefined);
+      const osVersion = info.osVersion ?? info.android ?? "";
       return {
         serial,
+        platform,
+        ...(kind ? { kind } : {}),
         name: info.name ?? "",
         model: info.model,
         android: info.android ?? "",
+        osVersion,
         battery: current ? (info.battery ?? null) : null,
         tempC: current ? (info.tempC ?? null) : null,
         lastSeen: info.lastSeen,
@@ -323,12 +360,11 @@ export class Store {
     } catch (error) {
       const message = error instanceof Error ? error.message : "";
       // Driver diagnostics may contain the text supplied to a field.
-      const reason =
-        /^(ambiguous|not_found|not_reached|target_moved|device_not_ready|device_busy|operation_lock_lost|not_leased|leased_by_another_owner|redis_unavailable|invalid_package|invalid_key|invalid_meta|invalid_remote_path|local_file_not_found)$/.test(
+      const known =
+        /^(ambiguous|not_found|not_reached|target_moved|device_not_ready|device_busy|operation_lock_lost|not_leased|leased_by_another_owner|redis_unavailable|invalid_package|invalid_bundle_id|invalid_key|invalid_meta|invalid_remote_path|local_file_not_found|unsupported_ios_key_meta|unsupported_ios_key|not_editable)(?::|$)/.exec(
           message,
-        )
-          ? message
-          : "operation_failed";
+        );
+      const reason = known?.[1] ?? "operation_failed";
       await this.record(serial, { ...event, status: "error", error: reason });
       throw error;
     }

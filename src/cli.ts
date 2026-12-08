@@ -2,10 +2,12 @@
 import { parseArgs } from "node:util";
 import * as adb from "./adb";
 import { resolveKey } from "./android";
+import { parseDeviceTarget } from "./devices";
+import { validateIosRemotePath } from "./ios";
 import { execute } from "./manager";
 import { startWatchServer } from "./watch";
 
-const help = `Control an Android USB phone or emulator through local ADB.
+const help = `Control an Android or iOS USB phone, emulator, or simulator.
 agent-phone devices
 agent-phone lease SERIAL --why TASK
 agent-phone release SERIAL
@@ -15,17 +17,17 @@ agent-phone routine save NAME FILE.json | list | show NAME
 agent-phone routine run NAME SERIAL --why TASK
 
 Commands below take SERIAL and --why TASK.
-  state                        active app, screen and keyboard
-  snapshot                     visible Android elements
+  state                        active app, screen/lock and keyboard
+  snapshot                     visible UI elements
   screenshot FILE.jpg          save the screen
   find LABEL | --id ID         show one matching element
   wait LABEL | --id ID         wait for a match (10 seconds)
-  open PACKAGE [--fresh]       launch an app (force-stop first with --fresh)
+  open APP [--fresh]           launch an app (stop first with --fresh)
   tap LABEL | --id ID | X Y    tap an element or a point
   set-text TEXT [--id ID]      replace text in the selected or focused field
   swipe X1 Y1 X2 Y2            swipe between two points (300 ms)
-  key KEY [--meta N]           send a key (BACK, HOME, WAKEUP, SLEEP, VOLUME_UP, or 0-400)
-  push LOCAL REMOTE [--scan]   push a file onto the phone (--scan updates Gallery)
+  key KEY [--meta N]           send a key (HOME, BACK, LOCK, UNLOCK, WAKEUP, SLEEP, VOLUME_UP, or 0-400)
+  push LOCAL REMOTE [--scan]   push a file onto the phone (--scan updates Gallery/Photos)
   pull REMOTE LOCAL            pull a file from the phone
 
 Use -- before positional text starting with a dash.`;
@@ -94,14 +96,47 @@ export function plan(argv: string[], routine?: string): string[] {
     return ["lease", serial, `--task=${why}`];
   }
   if (!command) throw new UsageError(help);
-  const [action, ...options] = actionArgs(command, words, { id, meta, fresh, scan });
+  const [action, ...options] = actionArgs(command, words, { id, meta, fresh, scan }, serial);
   return [action, serial, `--why=${why}`, ...options];
+}
+
+function isValidKey(value: string): boolean {
+  const upper = value.trim().toUpperCase();
+  if (upper === "LOCK" || upper === "UNLOCK") return true;
+  try {
+    resolveKey(value);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function validateRemotePathFor(remotePath: string, serial?: string): void {
+  if (serial && parseDeviceTarget(serial).platform === "ios") {
+    try {
+      validateIosRemotePath(remotePath);
+    } catch {
+      throw new UsageError(
+        "Remote path must be an absolute path or @bundle.id:path without control characters or '..'.",
+      );
+    }
+    return;
+  }
+  try {
+    adb.validateRemotePath(remotePath);
+    if (remotePath.split(/[\\/]/).includes("..")) throw new Error("invalid_remote_path");
+  } catch {
+    throw new UsageError(
+      "Remote path must be an absolute path without control characters or '..'.",
+    );
+  }
 }
 
 function actionArgs(
   command: string,
   words: string[],
   opts: { id?: string; meta?: string; fresh?: boolean; scan?: boolean } = {},
+  serial?: string,
 ): [string, ...string[]] {
   const { id, meta, fresh, scan } = opts;
   const first = words[0];
@@ -127,19 +162,14 @@ function actionArgs(
       if (words.length === 0 && noId && noExtra) return [command === "snapshot" ? "ui" : "state"];
       break;
     case "open":
-      if (!first || !/^[A-Za-z]\w*(\.\w+)+$/.test(first))
-        throw new UsageError("Invalid Android package.");
+      if (!first || !/^[A-Za-z][\w-]*(\.[\w-]+)+$/.test(first))
+        throw new UsageError("Invalid app identifier.");
       if (words.length === 1 && noId && noMeta && !scan) {
         return fresh ? [command, "--fresh", "--", first] : [command, "--", first];
       }
       break;
     case "key":
-      if (!first) throw new UsageError("Invalid Android key.");
-      try {
-        resolveKey(first);
-      } catch {
-        throw new UsageError("Invalid Android key.");
-      }
+      if (!first || !isValidKey(first)) throw new UsageError("Invalid key.");
       if (words.length === 1 && noId && !fresh && !scan) {
         if (!noMeta) {
           if (!/^\d+$/.test(meta) || Number(meta) > 0x7fffffff)
@@ -154,21 +184,13 @@ function actionArgs(
       break;
     case "push":
       if (words.length === 2 && first && words[1] && noId && noMeta && !fresh) {
-        try {
-          adb.validateRemotePath(words[1]);
-        } catch {
-          throw new UsageError("Remote path must be an absolute path without control characters.");
-        }
+        validateRemotePathFor(words[1], serial);
         return scan ? [command, "--scan", "--", first, words[1]] : [command, "--", first, words[1]];
       }
       break;
     case "pull":
       if (words.length === 2 && first && words[1] && noId && noExtra) {
-        try {
-          adb.validateRemotePath(first);
-        } catch {
-          throw new UsageError("Remote path must be an absolute path without control characters.");
-        }
+        validateRemotePathFor(first, serial);
         return [command, "--", first, words[1]];
       }
       break;

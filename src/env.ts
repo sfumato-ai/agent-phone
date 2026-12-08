@@ -54,3 +54,99 @@ export function redisUrl(): string {
 export function localLeaseDir(): string {
   return process.env.AGENT_PHONE_LOCAL_STATE ?? join(homedir(), ".agent-phone", "local-leases");
 }
+
+function loopbackHttpUrl(name: string, fallback: string): string {
+  let url: URL;
+  try {
+    url = new URL(process.env[name]?.trim() || fallback);
+  } catch {
+    throw new Error(`${name} must be a loopback HTTP address.`);
+  }
+  if (
+    url.protocol !== "http:" ||
+    !["localhost", "127.0.0.1", "[::1]"].includes(url.hostname) ||
+    url.username ||
+    url.password ||
+    url.search ||
+    url.hash
+  ) {
+    throw new Error(`${name} must be a loopback HTTP address.`);
+  }
+  return url.href.replace(/\/+$/, "");
+}
+
+export function appiumUrl(): string {
+  return loopbackHttpUrl("AGENT_PHONE_APPIUM_URL", "http://127.0.0.1:4723");
+}
+
+export function iosSigningConfig(): {
+  xcodeOrgId?: string;
+  xcodeSigningId?: string;
+  updatedWDABundleId?: string;
+} {
+  const xcodeOrgId = process.env.AGENT_PHONE_IOS_TEAM_ID?.trim();
+  const xcodeSigningId = process.env.AGENT_PHONE_IOS_SIGNING_ID?.trim();
+  const updatedWDABundleId = process.env.AGENT_PHONE_IOS_WDA_BUNDLE_ID?.trim();
+  return {
+    ...(xcodeOrgId ? { xcodeOrgId } : {}),
+    ...(xcodeSigningId ? { xcodeSigningId } : {}),
+    ...(updatedWDABundleId ? { updatedWDABundleId } : {}),
+  };
+}
+
+export function developerDir(): string | undefined {
+  return process.env.DEVELOPER_DIR;
+}
+
+export function usbmuxSocket(): string {
+  return (
+    process.env.AGENT_PHONE_USBMUX_SOCKET?.trim() ||
+    process.env.AGENT_PHONE_WDA_SOCKET?.trim() ||
+    "/var/run/usbmuxd"
+  );
+}
+
+export function iosDirectEnabled(): boolean {
+  if (process.env.AGENT_PHONE_IOS_DIRECT === "0") return false;
+  if (process.env.AGENT_PHONE_IOS_DIRECT === "1") return true;
+  if (process.env.AGENT_PHONE_USBMUX_SOCKET?.trim() || process.env.AGENT_PHONE_WDA_SOCKET?.trim()) {
+    return true;
+  }
+  const rawAppium = process.env.AGENT_PHONE_APPIUM_URL?.trim();
+  if (rawAppium) {
+    const normalized = rawAppium.replace(/\/+$/, "");
+    if (normalized !== "http://127.0.0.1:4723" && normalized !== "http://localhost:4723") {
+      return false;
+    }
+  }
+  return true;
+}
+
+export function iosMjpegEnabled(): boolean {
+  return process.env.AGENT_PHONE_IOS_MJPEG !== "0";
+}
+
+export function iosCaptureEnabled(): boolean {
+  return process.env.AGENT_PHONE_IOS_CAPTURE !== "0";
+}
+
+export function iosAutostartEnabled(): boolean {
+  return process.env.AGENT_PHONE_IOS_AUTOSTART !== "0";
+}
+
+export function iosHidEnabled(): boolean {
+  if (process.env.AGENT_PHONE_IOS_HID === "0") return false;
+  return iosDirectEnabled();
+}
+
+export function iosTunneldUrl(): string {
+  return loopbackHttpUrl("AGENT_PHONE_IOS_TUNNELD_URL", "http://127.0.0.1:49151");
+}
+
+export function iosCacheRoot(): string {
+  return join(process.env.XDG_CACHE_HOME || join(homedir(), ".cache"), "agent-phone", "ios");
+}
+
+export function withDeveloperDir(dir?: string): NodeJS.ProcessEnv {
+  return dir ? { ...process.env, DEVELOPER_DIR: dir } : process.env;
+}

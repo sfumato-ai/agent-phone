@@ -6,6 +6,8 @@ import { join } from "node:path";
 import { RedisClient } from "bun";
 import { execute } from "../src/manager";
 
+import type { DeviceInfo, Selector } from "../src/types";
+
 const prefix = `agent-phone:${hostname()}:`;
 const owner = `${userInfo().username}/alice`;
 const keys = ["AGENT_PHONE_REDIS_URL", "AGENT_PHONE_LOCAL_STATE", "AGENT_PHONE_OWNER"] as const;
@@ -14,24 +16,17 @@ let folder: string;
 let socket: string;
 let server: Bun.Subprocess | undefined;
 let redis: RedisClient;
-type Phone = {
-  serial: string;
-  state: string;
-  model: string;
-  name?: string;
-  android?: string;
-  battery?: number | null;
-  tempC?: number | null;
-  problem?: string | null;
-};
-let online: Phone[];
-type Selector = { text?: string; id?: string };
+let online: DeviceInfo[];
 type Input = { command: string; words: string[]; selector?: Selector };
 let actions: Input[];
+let listCalls: Array<{ probe?: boolean; serial?: string }>;
 let drive: (input: Input, beforeInput: () => Promise<void>) => Promise<unknown>;
 const devices = {
-  listDevices: async () => online,
-  android: (_serial: string) => ({
+  listDevices: async (probe?: boolean, serial?: string) => {
+    listCalls.push({ probe, serial });
+    return online;
+  },
+  phone: (_serial: string) => ({
     drive: (
       command: string,
       words: string[],
@@ -89,6 +84,7 @@ beforeEach(async () => {
   await redis.send("FLUSHDB", []);
   online = [{ serial: "one", state: "device", model: "test" }];
   actions = [];
+  listCalls = [];
   drive = async (_action, beforeInput) => {
     await beforeInput();
     return null;
@@ -141,7 +137,7 @@ test("two CLI processes race for one lease and only the winner can act", async (
     import { execute } from "./src/manager";
     const devices = {
       listDevices: async () => [{ serial: "one", state: "device", model: "test" }],
-      android: () => ({ close: async () => {} }),
+      phone: () => ({ drive: async () => null, close: async () => {} }),
     };
     try { console.log(JSON.stringify(await execute(["lease", "one", "--task=race"], undefined, devices))); }
     catch (error) { console.error(error.message); process.exitCode = 1; }
@@ -408,4 +404,81 @@ test("inventory retains Settings device name across disconnects and flags unheal
       },
     ],
   });
+});
+
+test("inventory persists platform, kind, and osVersion across iOS and legacy Android rows, and isolates checkReady", async () => {
+  // Seed a legacy pre-iOS Android inventory row without platform/kind/osVersion.
+  await redis.hset(`${prefix}inventory`, {
+    legacy1: JSON.stringify({ model: "Pixel_6", name: "Old Pixel", android: "13", lastSeen: 100 }),
+  });
+  online = [
+    {
+      serial: "ios-sim:booted-1",
+      state: "device",
+      model: "iPhone 16",
+      platform: "ios",
+      kind: "simulator",
+      name: "Sim 16",
+      osVersion: "18.2",
+      problem: null,
+    },
+    {
+      serial: "ios:00008101-USB",
+      state: "unauthorized",
+      model: "iPhone 15 Pro",
+      platform: "ios",
+      kind: "usb",
+      name: "Ana iPhone",
+      osVersion: "18.3",
+      problem: "unpaired",
+    },
+  ];
+  expect(await run(["phones"])).toMatchObject({
+    counts: { known: 3, active: 1, available: 1, busy: 0 },
+    phones: [
+      {
+        serial: "ios-sim:booted-1",
+        platform: "ios",
+        kind: "simulator",
+        name: "Sim 16",
+        osVersion: "18.2",
+        healthy: true,
+        problem: null,
+      },
+      {
+        serial: "ios:00008101-USB",
+        platform: "ios",
+        kind: "usb",
+        name: "Ana iPhone",
+        osVersion: "18.3",
+        healthy: false,
+        problem: "unpaired",
+      },
+      {
+        serial: "legacy1",
+        platform: "android",
+        kind: "usb",
+        name: "Old Pixel",
+        android: "13",
+        osVersion: "13",
+        state: "disconnected",
+        healthy: false,
+      },
+    ],
+  });
+
+  listCalls = [];
+  await reserve("ios-sim:booted-1");
+  expect(listCalls).toEqual([{ probe: false, serial: "ios-sim:booted-1" }]);
+
+  drive = async () => {
+    throw new Error("unsupported_ios_key: BACK");
+  };
+  await expect(run(["key", "ios-sim:booted-1", "--why=test", "--", "BACK"])).rejects.toThrow(
+    "unsupported_ios_key: BACK",
+  );
+  const history = (await run(["history", "ios-sim:booted-1"])) as {
+    events: { status: string; error?: string }[];
+  };
+  expect(history.events[0]).toMatchObject({ status: "error", error: "unsupported_ios_key" });
 });

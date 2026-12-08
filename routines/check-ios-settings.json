@@ -1,0 +1,5 @@
+[
+  ["open", "com.apple.Preferences"],
+  ["snapshot"],
+  ["state"]
+]

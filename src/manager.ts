@@ -1,13 +1,13 @@
-import { Android, listDevices } from "./android";
+import { createPhone, listAllDevices } from "./devices";
 import { Store } from "./store";
-import type { ActionFlags, DeviceInfo, Selector } from "./types";
+import type { ActionFlags, DeviceInfo, Phone, Selector } from "./types";
 
 interface Devices {
-  listDevices(probe?: boolean): Promise<DeviceInfo[]>;
-  android(serial: string): Pick<Android, "drive" | "close">;
+  listDevices(probe?: boolean, serial?: string): Promise<DeviceInfo[]>;
+  phone(serial: string): Phone;
 }
 
-const local: Devices = { listDevices, android: (serial) => new Android(serial) };
+const local: Devices = { listDevices: listAllDevices, phone: createPhone };
 
 // Saved routines use these same argument arrays. Text after "--" is always literal.
 function actionOptions(options: string[]) {
@@ -92,7 +92,7 @@ export async function execute(
 
     const why = reason.slice(reason.indexOf("=") + 1);
     const checkReady = async () => {
-      const phones = await devices.listDevices(false);
+      const phones = await devices.listDevices(false, serial);
       if (!phones.some((p) => p.serial === serial && p.state === "device"))
         throw new Error("device_not_ready");
     };
@@ -108,7 +108,7 @@ export async function execute(
         });
       }
 
-      const android = devices.android(serial);
+      const phone = devices.phone(serial);
       const beforeInput = async () => {
         await extend();
         await store.requireOwner(serial);
@@ -127,7 +127,7 @@ export async function execute(
           async () => {
             await store.requireOwner(serial);
             await checkReady();
-            return android.drive(action, words, selector, beforeInput, parsedFlags);
+            return phone.drive(action, words, selector, beforeInput, parsedFlags);
           },
           details,
         );
@@ -135,15 +135,15 @@ export async function execute(
 
       try {
         if (command === "routine-run") {
-          const name = actionOptions(options).words[0]!;
+          const name = actionOptions(options).words[0] ?? "";
           return await runRoutine(store, serial, name, why, extend, drive);
         }
-        const answer = await drive(command!, options);
-        return ["ui", "find", "screenshot", "push", "pull"].includes(command!)
+        const answer = await drive(command ?? "", options);
+        return ["ui", "find", "screenshot", "push", "pull"].includes(command ?? "")
           ? answer
           : { action: command, answer };
       } finally {
-        await android.close();
+        await phone.close();
       }
     });
   } finally {
