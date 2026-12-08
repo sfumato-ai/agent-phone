@@ -14,6 +14,7 @@ import type { Socket } from "node:net";
 import { homedir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { promisify } from "node:util";
+import { SaxesParser } from "saxes";
 import { appleDeveloperDirectory } from "./apple-devices";
 import * as env from "./env";
 import type { ActionFlags, Phone, Selector } from "./types";
@@ -66,6 +67,53 @@ export type ParsedControl = UiControl & {
   editable: boolean;
 };
 
+type RawControlFields = {
+  type?: string;
+  label?: string | null;
+  name?: string | null;
+  rawIdentifier?: string | null;
+  value?: string | number | boolean | null;
+  enabled?: string | boolean;
+  focused?: string | boolean;
+  hittable?: string | boolean;
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+};
+
+function buildParsedControl(input: RawControlFields): ParsedControl | undefined {
+  if (
+    !Number.isFinite(input.x) ||
+    !Number.isFinite(input.y) ||
+    !Number.isFinite(input.width) ||
+    !Number.isFinite(input.height) ||
+    input.width <= 0 ||
+    input.height <= 0 ||
+    input.x + input.width <= 0 ||
+    input.y + input.height <= 0
+  ) {
+    return undefined;
+  }
+  const label = input.label != null ? String(input.label) : "";
+  const rawValue = input.value !== null && input.value !== undefined ? String(input.value) : "";
+  const editable = isEditType(input.type);
+  const text = editable ? rawValue || label : label || rawValue;
+  const desc = label !== text ? label : "";
+  const id = input.name || input.rawIdentifier || "";
+  const clickable = isTruthy(input.enabled) && (input.hittable == null || isTruthy(input.hittable));
+  return {
+    text,
+    desc,
+    id,
+    center: [Math.floor(input.x + input.width / 2), Math.floor(input.y + input.height / 2)],
+    clickable,
+    focused: isTruthy(input.focused),
+    rawLabel: label,
+    editable,
+  };
+}
+
 export function parseWdaSourceTree(root: WdaSourceNode): ParsedControl[] {
   const controls: ParsedControl[] = [];
 
@@ -76,34 +124,23 @@ export function parseWdaSourceTree(root: WdaSourceNode): ParsedControl[] {
       typeof rect.x === "number" &&
       typeof rect.y === "number" &&
       typeof rect.width === "number" &&
-      typeof rect.height === "number" &&
-      Number.isFinite(rect.x) &&
-      Number.isFinite(rect.y) &&
-      Number.isFinite(rect.width) &&
-      Number.isFinite(rect.height) &&
-      rect.width > 0 &&
-      rect.height > 0 &&
-      rect.x + rect.width > 0 &&
-      rect.y + rect.height > 0
+      typeof rect.height === "number"
     ) {
-      const label = node.label != null ? String(node.label) : "";
-      const rawValue = node.value !== null && node.value !== undefined ? String(node.value) : "";
-      const editable = isEditType(node.type);
-      const text = editable ? rawValue || label : label || rawValue;
-      const desc = label !== text ? label : "";
-      const id = node.name || node.rawIdentifier || "";
-      const clickable =
-        isTruthy(node.isEnabled) && (node.isHittable == null || isTruthy(node.isHittable));
-      controls.push({
-        text,
-        desc,
-        id,
-        center: [Math.floor(rect.x + rect.width / 2), Math.floor(rect.y + rect.height / 2)],
-        clickable,
-        focused: isTruthy(node.isFocused),
-        rawLabel: label,
-        editable,
+      const control = buildParsedControl({
+        type: node.type,
+        label: node.label,
+        name: node.name,
+        rawIdentifier: node.rawIdentifier,
+        value: node.value,
+        enabled: node.isEnabled,
+        focused: node.isFocused,
+        hittable: node.isHittable,
+        x: rect.x,
+        y: rect.y,
+        width: rect.width,
+        height: rect.height,
       });
+      if (control) controls.push(control);
     }
     if (Array.isArray(node.children)) {
       for (const child of node.children) {
@@ -113,6 +150,36 @@ export function parseWdaSourceTree(root: WdaSourceNode): ParsedControl[] {
   };
 
   visit(root);
+  return controls;
+}
+
+export function parseWdaSourceXml(xml: string): ParsedControl[] {
+  if (!xml.trim()) return [];
+  const controls: ParsedControl[] = [];
+  const parser = new SaxesParser();
+  parser.on("opentag", ({ name, attributes }) => {
+    const rawX = attributes.x;
+    const rawY = attributes.y;
+    const rawW = attributes.width;
+    const rawH = attributes.height;
+    if (!rawX || !rawY || !rawW || !rawH) return;
+    const control = buildParsedControl({
+      type: attributes.type || name,
+      label: attributes.label,
+      name: attributes.name,
+      rawIdentifier: attributes.rawIdentifier,
+      value: attributes.value,
+      enabled: attributes.enabled,
+      focused: attributes.focused,
+      hittable: attributes.hittable,
+      x: Number(rawX),
+      y: Number(rawY),
+      width: Number(rawW),
+      height: Number(rawH),
+    });
+    if (control) controls.push(control);
+  });
+  parser.write(xml).close();
   return controls;
 }
 
@@ -701,15 +768,23 @@ export class IPhone implements Phone {
     try {
       const reply = await session.client.request<unknown>(
         "GET",
-        "/source?format=json&excluded_attributes=visible",
+        "/source?format=xml&excluded_attributes=visible",
       );
-      if (!reply.value || typeof reply.value !== "object" || Array.isArray(reply.value)) {
+      const raw = reply.value;
+      let parsed: ParsedControl[];
+      if (typeof raw === "string") {
+        if (!raw.trim()) {
+          session.sourceUnsupported = true;
+          return undefined;
+        }
+        parsed = parseWdaSourceXml(raw);
+      } else if (raw && typeof raw === "object" && !Array.isArray(raw)) {
+        parsed = parseWdaSourceTree(raw as WdaSourceNode);
+      } else {
         session.sourceUnsupported = true;
         return undefined;
       }
-      return parseWdaSourceTree(reply.value as WdaSourceNode).filter((control) =>
-        matchesSelector(control, on),
-      );
+      return parsed.filter((control) => matchesSelector(control, on));
     } catch (error) {
       if (
         error instanceof WdaHttpError &&

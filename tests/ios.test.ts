@@ -9,6 +9,7 @@ import {
   buildIosCapabilities,
   IPhone,
   parseWdaSourceTree,
+  parseWdaSourceXml,
   readImageDimensions,
   resolveIosKey,
   type UiControl,
@@ -587,33 +588,13 @@ test("physical IPhone uses direct usbmuxd WDA without touching Appium and keeps 
   const jpeg = Buffer.from([0xff, 0xd8, 0xff, 0xe0, 0xff, 0xd9]).toString("base64");
   let activeSid: string | null = null;
 
-  const sourceTree: WdaSourceNode = {
-    type: "Application",
-    name: null,
-    label: null,
-    isEnabled: "0",
-    rect: { x: 0, y: 0, width: 393, height: 852 },
-    children: [
-      {
-        type: "TextField",
-        label: "Search",
-        name: "query",
-        value: "Café",
-        isEnabled: "1",
-        isFocused: "1",
-        rect: { x: 2, y: 4, width: 10, height: 12 },
-      },
-      {
-        type: "Button",
-        label: "Search",
-        name: "go",
-        value: null,
-        isEnabled: "1",
-        isFocused: "0",
-        rect: { x: 20, y: 40, width: 80, height: 40 },
-      },
-    ],
-  };
+  const sourceXml = [
+    '<?xml version="1.0" encoding="UTF-8"?>',
+    '<XCUIElementTypeApplication type="XCUIElementTypeApplication" enabled="false" x="0" y="0" width="393" height="852">',
+    '  <XCUIElementTypeTextField type="XCUIElementTypeTextField" label="Search" name="query" value="Café" enabled="true" focused="true" x="2" y="4" width="10" height="12"/>',
+    '  <XCUIElementTypeButton type="XCUIElementTypeButton" label="Search" name="go" enabled="true" focused="false" x="20" y="40" width="80" height="40"/>',
+    "</XCUIElementTypeApplication>",
+  ].join("\n");
 
   appium(() => {
     throw new Error("Appium should not be called while direct WDA is healthy");
@@ -630,8 +611,8 @@ test("physical IPhone uses direct usbmuxd WDA without touching Appium and keeps 
     if (path === "/session/wda-warm-1/appium/settings") return { value: {} };
     if (path === "/wda/activeAppInfo") return { value: { bundleId: "com.apple.Preferences" } };
     if (path === "/wda/locked") return { value: false };
-    if (method === "GET" && path === "/source?format=json&excluded_attributes=visible") {
-      return { value: sourceTree };
+    if (method === "GET" && path === "/source?format=xml&excluded_attributes=visible") {
+      return { value: sourceXml };
     }
     if (path === "/session/wda-warm-1/elements") {
       if (body.using === "class name" && body.value === "XCUIElementTypeKeyboard") {
@@ -701,7 +682,7 @@ test("physical IPhone uses direct usbmuxd WDA without touching Appium and keeps 
     });
     expect(
       mockWda.wdaCalls.filter(
-        (c) => c.method === "GET" && c.path === "/source?format=json&excluded_attributes=visible",
+        (c) => c.method === "GET" && c.path === "/source?format=xml&excluded_attributes=visible",
       ),
     ).toHaveLength(2);
     expect(
@@ -1044,76 +1025,174 @@ test("parseWdaSourceTree parses iOS 18 Calculator and Settings WDA JSON trees ac
   ]);
 });
 
-test("direct WDA uses single-shot /source for ui, find, wait, and selector tap with zero visible == 1 calls", async () => {
+test("parseWdaSourceXml parses iOS 18 Calculator and Settings WDA XML trees accurately", () => {
+  const calculatorXml = [
+    '<?xml version="1.0" encoding="UTF-8"?>',
+    '<XCUIElementTypeApplication type="XCUIElementTypeApplication" name="Calculator" label="Calculator" enabled="true" accessible="false" x="0" y="0" width="414" height="896" index="0" traits="" processId="593" bundleId="com.apple.calculator">',
+    '  <XCUIElementTypeScrollView type="XCUIElementTypeScrollView" name="StandardResultView" label="Result" enabled="true" accessible="false" x="16" y="210" width="382" height="44" index="0" traits="">',
+    '    <XCUIElementTypeStaticText type="XCUIElementTypeStaticText" value="42" name="42" label="42" enabled="true" accessible="true" x="300" y="210" width="90" height="44" index="0"/>',
+    "  </XCUIElementTypeScrollView>",
+    '  <XCUIElementTypeOther enabled="false" x="0" y="0" width="0" height="0">',
+    '    <XCUIElementTypeButton label="7" rawIdentifier="calc.digit.7" enabled="1" focused="0" hittable="1" x="16" y="500" width="88" height="88"/>',
+    '    <XCUIElementTypeButton type="XCUIElementTypeButton" label="OffscreenLeft" name="offscreen" enabled="true" x="-100" y="20" width="80" height="40"/>',
+    '    <XCUIElementTypeButton type="XCUIElementTypeButton" label="OffscreenTop" name="offscreen-top" enabled="true" x="10" y="-40" width="80" height="40"/>',
+    '    <XCUIElementTypeButton type="XCUIElementTypeButton" label="NoRect" name="no-rect" enabled="true"/>',
+    '    <XCUIElementTypeButton type="XCUIElementTypeButton" label="BadCoord" name="bad-coord" enabled="true" x="NaN" y="10" width="80" height="40"/>',
+    '    <XCUIElementTypeButton type="XCUIElementTypeButton" label="ZeroHeight" name="zero-h" enabled="true" x="10" y="10" width="80" height="0"/>',
+    '    <XCUIElementTypeButton type="XCUIElementTypeButton" label="Covered" name="covered" enabled="true" hittable="false" x="20" y="20" width="40" height="40"/>',
+    "  </XCUIElementTypeOther>",
+    "</XCUIElementTypeApplication>",
+  ].join("\n");
+
+  expect(parseWdaSourceXml(calculatorXml)).toEqual([
+    {
+      text: "Calculator",
+      desc: "",
+      id: "Calculator",
+      center: [207, 448],
+      clickable: true,
+      focused: false,
+      rawLabel: "Calculator",
+      editable: false,
+    },
+    {
+      text: "Result",
+      desc: "",
+      id: "StandardResultView",
+      center: [207, 232],
+      clickable: true,
+      focused: false,
+      rawLabel: "Result",
+      editable: false,
+    },
+    {
+      text: "42",
+      desc: "",
+      id: "42",
+      center: [345, 232],
+      clickable: true,
+      focused: false,
+      rawLabel: "42",
+      editable: false,
+    },
+    {
+      text: "7",
+      desc: "",
+      id: "calc.digit.7",
+      center: [60, 544],
+      clickable: true,
+      focused: false,
+      rawLabel: "7",
+      editable: false,
+    },
+    {
+      text: "Covered",
+      desc: "",
+      id: "covered",
+      center: [40, 40],
+      clickable: false,
+      focused: false,
+      rawLabel: "Covered",
+      editable: false,
+    },
+  ]);
+
+  const settingsXml = [
+    '<?xml version="1.0" encoding="UTF-8"?>',
+    '<XCUIElementTypeApplication type="XCUIElementTypeApplication" name="Settings" label="Settings" enabled="true" focused="false" x="0" y="0" width="414" height="896">',
+    '  <XCUIElementTypeSearchField label="Search &amp; Filter" name="settings.search" value="&quot;Wi-Fi&quot; &lt;5G&gt;" enabled="true" focused="true" x="16" y="98" width="382" height="36"/>',
+    '  <XCUIElementTypeTextField type="XCUIElementTypeTextField" label="Proxy Host" name="proxy.host" enabled="1" focused="0" x="16" y="150" width="382" height="44"/>',
+    '  <XCUIElementTypeCell type="XCUIElementTypeCell" label="Wi-Fi &amp; Network" name="WIFI" value="HomeNet" enabled="true" focused="false" x="0" y="220" width="414" height="44"/>',
+    '  <XCUIElementTypeStaticText type="XCUIElementTypeStaticText" value="0" enabled="false" x="16" y="280" width="60" height="20"/>',
+    "</XCUIElementTypeApplication>",
+  ].join("\n");
+
+  expect(parseWdaSourceXml(settingsXml)).toEqual([
+    {
+      text: "Settings",
+      desc: "",
+      id: "Settings",
+      center: [207, 448],
+      clickable: true,
+      focused: false,
+      rawLabel: "Settings",
+      editable: false,
+    },
+    {
+      text: '"Wi-Fi" <5G>',
+      desc: "Search & Filter",
+      id: "settings.search",
+      center: [207, 116],
+      clickable: true,
+      focused: true,
+      rawLabel: "Search & Filter",
+      editable: true,
+    },
+    {
+      text: "Proxy Host",
+      desc: "",
+      id: "proxy.host",
+      center: [207, 172],
+      clickable: true,
+      focused: false,
+      rawLabel: "Proxy Host",
+      editable: true,
+    },
+    {
+      text: "Wi-Fi & Network",
+      desc: "",
+      id: "WIFI",
+      center: [207, 242],
+      clickable: true,
+      focused: false,
+      rawLabel: "Wi-Fi & Network",
+      editable: false,
+    },
+    {
+      text: "0",
+      desc: "",
+      id: "",
+      center: [46, 290],
+      clickable: false,
+      focused: false,
+      rawLabel: "",
+      editable: false,
+    },
+  ]);
+
+  expect(parseWdaSourceXml("")).toEqual([]);
+  expect(parseWdaSourceXml("   \n")).toEqual([]);
+});
+
+test("direct WDA uses single-shot XML /source for ui, find, wait, and selector tap with zero visible == 1 calls", async () => {
   const udid = "00008110-0012345678900020";
   const sockPath = join(cache, "usbmuxd-source");
   let sourcePollCount = 0;
 
-  const calculatorReadyTree: WdaSourceNode = {
-    type: "Application",
-    label: "Calculator",
-    name: "Calculator",
-    isEnabled: "1",
-    isFocused: "0",
-    rect: { x: 0, y: 0, width: 414, height: 896 },
-    children: [
-      {
-        type: "Button",
-        label: "7",
-        name: "digit-7",
-        isEnabled: "1",
-        isFocused: "0",
-        rect: { x: 16, y: 500, width: 88, height: 88 },
-      },
-      {
-        type: "Button",
-        label: "Plus",
-        name: "op-plus-1",
-        isEnabled: "1",
-        isFocused: "0",
-        rect: { x: 310, y: 600, width: 88, height: 88 },
-      },
-      {
-        type: "Button",
-        label: "Plus",
-        name: "op-plus-2",
-        isEnabled: "1",
-        isFocused: "0",
-        rect: { x: 310, y: 700, width: 88, height: 88 },
-      },
-      {
-        type: "TextField",
-        label: "Formula",
-        name: "query",
-        value: "7+1",
-        isEnabled: "1",
-        isFocused: "1",
-        rect: { x: 20, y: 120, width: 374, height: 48 },
-      },
-    ],
-  };
+  const calculatorEmptyXml = [
+    '<?xml version="1.0" encoding="UTF-8"?>',
+    '<XCUIElementTypeApplication type="XCUIElementTypeApplication" label="Calculator" name="Calculator" enabled="true" x="0" y="0" width="414" height="896"/>',
+  ].join("\n");
+
+  const calculatorReadyXml = [
+    '<?xml version="1.0" encoding="UTF-8"?>',
+    '<XCUIElementTypeApplication type="XCUIElementTypeApplication" label="Calculator" name="Calculator" enabled="true" focused="false" x="0" y="0" width="414" height="896">',
+    '  <XCUIElementTypeButton type="XCUIElementTypeButton" label="7" name="digit-7" enabled="true" focused="false" x="16" y="500" width="88" height="88"/>',
+    '  <XCUIElementTypeButton type="XCUIElementTypeButton" label="Plus" name="op-plus-1" enabled="true" focused="false" x="310" y="600" width="88" height="88"/>',
+    '  <XCUIElementTypeButton type="XCUIElementTypeButton" label="Plus" name="op-plus-2" enabled="true" focused="false" x="310" y="700" width="88" height="88"/>',
+    '  <XCUIElementTypeTextField type="XCUIElementTypeTextField" label="Formula" name="query" value="7+1" enabled="true" focused="true" x="20" y="120" width="374" height="48"/>',
+    "</XCUIElementTypeApplication>",
+  ].join("\n");
 
   let activeEl: typeof field | undefined;
   const mockWda = await startMockUsbmuxWda(sockPath, udid, ({ method, path, body }) => {
     if (method === "GET" && path === "/status") {
       return { sessionId: "wda-src-1", value: { ready: true } };
     }
-    if (method === "GET" && path === "/source?format=json&excluded_attributes=visible") {
+    if (method === "GET" && path === "/source?format=xml&excluded_attributes=visible") {
       sourcePollCount += 1;
       // First wait poll returns tree without digit-7; second poll shows it.
-      if (sourcePollCount === 1) {
-        return {
-          value: {
-            type: "Application",
-            label: "Calculator",
-            name: "Calculator",
-            isEnabled: "1",
-            rect: { x: 0, y: 0, width: 414, height: 896 },
-            children: [],
-          },
-        };
-      }
-      return { value: calculatorReadyTree };
+      return { value: sourcePollCount === 1 ? calculatorEmptyXml : calculatorReadyXml };
     }
     if (path === "/session/wda-src-1/element/active") {
       return activeEl
@@ -1227,6 +1306,11 @@ test("direct WDA uses single-shot /source for ui, find, wait, and selector tap w
     ]);
 
     // Zero /element/active or /elements calls occurred for wait/ui/find/tap.
+    expect(
+      mockWda.wdaCalls.filter(
+        (c) => c.method === "GET" && c.path === "/source?format=xml&excluded_attributes=visible",
+      ),
+    ).toHaveLength(8);
     expect(mockWda.wdaCalls.some((c) => c.path.endsWith("/element/active"))).toBe(false);
     expect(mockWda.wdaCalls.some((c) => c.path.endsWith("/elements"))).toBe(false);
 
@@ -1249,6 +1333,53 @@ test("direct WDA uses single-shot /source for ui, find, wait, and selector tap w
   }
 });
 
+test("direct WDA falls back cleanly to parseWdaSourceTree when /source returns a JSON object", async () => {
+  const udid = "00008110-0012345678900023";
+  const sockPath = join(cache, "usbmuxd-json-fallback");
+  const jsonTree: WdaSourceNode = {
+    type: "Application",
+    label: "Calculator",
+    name: "Calculator",
+    isEnabled: "1",
+    rect: { x: 0, y: 0, width: 414, height: 896 },
+    children: [
+      {
+        type: "Button",
+        label: "Equals",
+        name: "op-eq",
+        isEnabled: "1",
+        rect: { x: 310, y: 780, width: 88, height: 88 },
+      },
+    ],
+  };
+
+  const mockWda = await startMockUsbmuxWda(sockPath, udid, ({ method, path }) => {
+    if (method === "GET" && path === "/status") {
+      return { sessionId: "wda-json-1", value: { ready: true } };
+    }
+    if (method === "GET" && path === "/source?format=xml&excluded_attributes=visible") {
+      return { value: jsonTree };
+    }
+    throw new Error(`Unexpected WDA call: ${method} ${path}`);
+  });
+
+  process.env.AGENT_PHONE_USBMUX_SOCKET = sockPath;
+  const usbPhone = new IPhone(udid, true);
+  try {
+    expect(await usbPhone.drive("find", [], { id: "op-eq" }, beforeInput)).toEqual({
+      text: "Equals",
+      desc: "",
+      id: "op-eq",
+      center: [354, 824],
+      clickable: true,
+      focused: false,
+    });
+  } finally {
+    await usbPhone.close();
+    await mockWda.stop();
+  }
+});
+
 test("direct WDA falls back cleanly to /elements when /source returns 404", async () => {
   const udid = "00008110-0012345678900021";
   const sockPath = join(cache, "usbmuxd-fallback");
@@ -1257,7 +1388,7 @@ test("direct WDA falls back cleanly to /elements when /source returns 404", asyn
     if (method === "GET" && path === "/status") {
       return { sessionId: "wda-fb-1", value: { ready: true } };
     }
-    if (method === "GET" && path === "/source?format=json&excluded_attributes=visible") {
+    if (method === "GET" && path === "/source?format=xml&excluded_attributes=visible") {
       return { status: 404, value: { error: "unknown command", message: "not supported" } };
     }
     if (path === "/session/wda-fb-1/elements") {
@@ -1285,7 +1416,7 @@ test("direct WDA falls back cleanly to /elements when /source returns 404", asyn
 
     // /source was probed once, cached as unsupported, and /elements handled both commands.
     expect(
-      mockWda.wdaCalls.filter((c) => c.path === "/source?format=json&excluded_attributes=visible"),
+      mockWda.wdaCalls.filter((c) => c.path === "/source?format=xml&excluded_attributes=visible"),
     ).toHaveLength(1);
     expect(mockWda.wdaCalls.filter((c) => c.path === "/session/wda-fb-1/elements")).toHaveLength(2);
     expect(mockWda.wdaCalls.some((c) => c.path === "/session/wda-fb-1/element/button/click")).toBe(
