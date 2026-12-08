@@ -176,6 +176,10 @@ function normalizeUdid(udid: string): string {
   return udid.replaceAll("-", "").toLowerCase();
 }
 
+export function sameUdid(a: string, b: string): boolean {
+  return a === b || normalizeUdid(a) === normalizeUdid(b);
+}
+
 function connectSocket(
   target: { path: string } | { host: string; port: number },
   timeoutMs: number,
@@ -341,9 +345,8 @@ export async function connectUsbPort(
   timeoutMs = 2000,
 ): Promise<Socket> {
   const devices = await listUsbDevices(socketPath, timeoutMs);
-  const target = normalizeUdid(udid);
   const device =
-    devices.find((d) => d.udid === udid) ?? devices.find((d) => normalizeUdid(d.udid) === target);
+    devices.find((d) => d.udid === udid) ?? devices.find((d) => sameUdid(d.udid, udid));
   if (!device) {
     throw new Error("usbmux_device_not_found");
   }

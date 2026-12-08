@@ -1,7 +1,9 @@
 import { afterAll, beforeAll, expect, test } from "bun:test";
 import { chmod, mkdir, mkdtemp, rm } from "node:fs/promises";
+import { createServer } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { parseXmlPlist } from "../src/usbmux";
 
 let folder: string;
 
@@ -313,4 +315,101 @@ test("listAllDevices falls back to Apple devices when ADB is unreachable and iso
       },
     ),
   ).rejects.toThrow();
+});
+
+test("listAllDevices uses usbmuxd fast path for non-probe USB iOS checks and falls back cleanly", async () => {
+  const sockPath = join(folder, "usbmuxd-fast");
+  const muxServer = await new Promise<ReturnType<typeof createServer>>((resolve, reject) => {
+    const srv = createServer((client) => {
+      let buf: Buffer = Buffer.alloc(0);
+      client.on("data", (chunk: Buffer) => {
+        buf = buf.length ? Buffer.concat([buf, chunk]) : chunk;
+        if (buf.length < 16) return;
+        const total = buf.readUInt32LE(0);
+        if (buf.length < total) return;
+        const tag = buf.readUInt32LE(12);
+        const req = parseXmlPlist(buf.subarray(16, total).toString("utf8")) as Record<
+          string,
+          unknown
+        >;
+        buf = Buffer.alloc(0);
+        if (req.MessageType === "ListDevices") {
+          const xml = [
+            '<?xml version="1.0" encoding="UTF-8"?>',
+            '<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">',
+            '<plist version="1.0"><dict><key>DeviceList</key><array><dict><key>DeviceID</key><integer>9</integer><key>Properties</key><dict><key>ConnectionType</key><string>USB</string><key>DeviceID</key><integer>9</integer><key>SerialNumber</key><string>00008101000123450000021e</string></dict></dict></array></dict></plist>',
+          ].join("\n");
+          const body = Buffer.from(xml, "utf8");
+          const header = Buffer.alloc(16);
+          header.writeUInt32LE(16 + body.length, 0);
+          header.writeUInt32LE(1, 4);
+          header.writeUInt32LE(8, 8);
+          header.writeUInt32LE(tag, 12);
+          client.write(Buffer.concat([header, body]));
+        }
+      });
+    });
+    srv.on("error", reject);
+    srv.listen(sockPath, () => resolve(srv));
+  });
+
+  try {
+    // Fast path: probe=false matches hyphen-insensitively via usbmuxd without invoking devicectl.
+    const fast = await runScript(
+      'import { listAllDevices } from "./src/devices"; console.log(JSON.stringify(await listAllDevices(false, "ios:00008101-000123450000021E")))',
+      { AGENT_PHONE_USBMUX_SOCKET: sockPath, FAIL_TOOL: "devicectl" },
+    );
+    expect(fast).toEqual([
+      {
+        serial: "ios:00008101-000123450000021E",
+        model: "",
+        platform: "ios",
+        kind: "usb",
+        state: "device",
+        problem: null,
+      },
+    ]);
+
+    // probe=true always runs full devicectl discovery.
+    await expect(
+      runScript(
+        'import { listAllDevices } from "./src/devices"; console.log(JSON.stringify(await listAllDevices(true, "ios:00008101-000123450000021E")))',
+        { AGENT_PHONE_USBMUX_SOCKET: sockPath, FAIL_TOOL: "devicectl" },
+      ),
+    ).rejects.toThrow("devicectl failed during discovery");
+
+    const probed = await runScript(
+      'import { listAllDevices } from "./src/devices"; console.log(JSON.stringify(await listAllDevices(true, "ios:00008101-000123450000021E")))',
+      { AGENT_PHONE_USBMUX_SOCKET: sockPath },
+    );
+    expect(probed).toHaveLength(4);
+    expect(probed[0]).toMatchObject({
+      serial: "ios:00008101-000123450000021E",
+      name: "Lab iPhone",
+      model: "iPhone 14 Pro Max",
+      osVersion: "18.3.1",
+    });
+
+    // Missing UDID in usbmuxd falls back to devicectl.
+    const missingFallback = await runScript(
+      'import { listAllDevices } from "./src/devices"; console.log(JSON.stringify(await listAllDevices(false, "ios:legacy-udid")))',
+      { AGENT_PHONE_USBMUX_SOCKET: sockPath },
+    );
+    expect(missingFallback).toHaveLength(4);
+    await expect(
+      runScript(
+        'import { listAllDevices } from "./src/devices"; console.log(JSON.stringify(await listAllDevices(false, "ios:legacy-udid")))',
+        { AGENT_PHONE_USBMUX_SOCKET: sockPath, FAIL_TOOL: "devicectl" },
+      ),
+    ).rejects.toThrow("devicectl failed during discovery");
+
+    // Unavailable usbmuxd socket falls back cleanly to devicectl.
+    const noSocketFallback = await runScript(
+      'import { listAllDevices } from "./src/devices"; console.log(JSON.stringify(await listAllDevices(false, "ios:00008101-000123450000021E")))',
+      { AGENT_PHONE_USBMUX_SOCKET: join(folder, "missing-usbmuxd") },
+    );
+    expect(noSocketFallback).toHaveLength(4);
+  } finally {
+    await new Promise<void>((resolve) => muxServer.close(() => resolve()));
+  }
 });

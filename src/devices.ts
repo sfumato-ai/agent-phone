@@ -3,6 +3,7 @@ import { Android, listDevices as listAndroidDevices } from "./android";
 import { appleDeveloperDirectory, listAppleDevices } from "./apple-devices";
 import { IPhone } from "./ios";
 import type { DeviceInfo, DeviceTarget, Phone } from "./types";
+import { listUsbDevices, sameUdid } from "./usbmux";
 
 export function parseDeviceTarget(serial: string): DeviceTarget {
   if (serial.startsWith("ios-sim:")) {
@@ -35,7 +36,29 @@ function isAdbUnreachable(error: unknown): boolean {
 export async function listAllDevices(probe = true, targetSerial?: string): Promise<DeviceInfo[]> {
   if (targetSerial) {
     const target = parseDeviceTarget(targetSerial);
-    if (target.platform === "ios") return listAppleDevices(target.kind);
+    if (target.platform === "ios") {
+      if (!probe && target.kind === "usb") {
+        const socketPath = process.env.AGENT_PHONE_USBMUX_SOCKET?.trim() || "/var/run/usbmuxd";
+        try {
+          const usbDevices = await listUsbDevices(socketPath, 1000);
+          if (usbDevices.some((device) => sameUdid(device.udid, target.udid))) {
+            return [
+              {
+                serial: target.serial,
+                model: "",
+                platform: "ios",
+                kind: "usb",
+                state: "device",
+                problem: null,
+              },
+            ];
+          }
+        } catch {
+          // Fall back to devicectl discovery when usbmuxd is unavailable.
+        }
+      }
+      return listAppleDevices(target.kind);
+    }
     return listAndroidDevices(probe);
   }
   const [androidResult, appleResult] = await Promise.all([

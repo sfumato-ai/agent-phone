@@ -200,14 +200,22 @@ export function validateIosRemotePath(path: string): void {
   }
 }
 
+function iosCacheRoot(): string {
+  return join(process.env.XDG_CACHE_HOME || join(homedir(), ".cache"), "agent-phone", "ios");
+}
+
+function udidHash(udid: string): string {
+  return createHash("sha256").update(udid).digest("hex");
+}
+
 export async function allocateIosPorts(udid: string): Promise<{
   wdaLocalPort: number;
   mjpegServerPort: number;
   derivedDataPath: string;
 }> {
   // WDA can outlive the client. Keep its port stable and atomically claim collisions across iPhones.
-  const hash = createHash("sha256").update(udid).digest("hex");
-  const root = join(process.env.XDG_CACHE_HOME || join(homedir(), ".cache"), "agent-phone", "ios");
+  const hash = udidHash(udid);
+  const root = iosCacheRoot();
   const slots = join(root, "ports");
   await mkdir(slots, { recursive: true });
   for (let attempts = 0; attempts < 8192; attempts++) {
@@ -324,8 +332,125 @@ function one<T>(found: T[]): T {
   return first;
 }
 
-async function saveJpeg(file: string, encoded: string) {
-  let bytes: Uint8Array = Buffer.from(encoded, "base64");
+export function readImageDimensions(
+  bytes: Uint8Array,
+): { width: number; height: number } | undefined {
+  // PNG: 8-byte signature + 4-byte length + "IHDR" + 4-byte width + 4-byte height
+  if (
+    bytes.length >= 24 &&
+    bytes[0] === 0x89 &&
+    bytes[1] === 0x50 &&
+    bytes[2] === 0x4e &&
+    bytes[3] === 0x47 &&
+    bytes[4] === 0x0d &&
+    bytes[5] === 0x0a &&
+    bytes[6] === 0x1a &&
+    bytes[7] === 0x0a &&
+    bytes[12] === 0x49 &&
+    bytes[13] === 0x48 &&
+    bytes[14] === 0x44 &&
+    bytes[15] === 0x52
+  ) {
+    const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+    const width = view.getUint32(16, false);
+    const height = view.getUint32(20, false);
+    return width > 0 && height > 0 ? { width, height } : undefined;
+  }
+
+  // JPEG: SOI (FF D8) followed by marker segments until SOFn (FF C0..CF except C4/C8/CC)
+  if (bytes.length >= 4 && bytes[0] === 0xff && bytes[1] === 0xd8) {
+    const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+    let i = 2;
+    while (i + 1 < bytes.length) {
+      if (bytes[i] !== 0xff) return undefined;
+      while (i < bytes.length && bytes[i] === 0xff) i++;
+      if (i >= bytes.length) return undefined;
+      const marker = view.getUint8(i++);
+      if (marker === 0xd9 || marker === 0xda) return undefined;
+      if (marker === 0x01 || (marker >= 0xd0 && marker <= 0xd7)) continue;
+      if (i + 1 >= bytes.length) return undefined;
+      const len = view.getUint16(i, false);
+      if (len < 2 || i + len > bytes.length) return undefined;
+      if (
+        marker >= 0xc0 &&
+        marker <= 0xcf &&
+        marker !== 0xc4 &&
+        marker !== 0xc8 &&
+        marker !== 0xcc
+      ) {
+        if (len < 7) return undefined;
+        const height = view.getUint16(i + 3, false);
+        const width = view.getUint16(i + 5, false);
+        return width > 0 && height > 0 ? { width, height } : undefined;
+      }
+      i += len;
+    }
+  }
+
+  return undefined;
+}
+
+type ScreenCache = {
+  sessionId: string;
+  width: number;
+  height: number;
+  pixelWidth: number;
+  pixelHeight: number;
+};
+
+function screenCachePath(udid: string): string {
+  return join(iosCacheRoot(), `screen-${udidHash(udid)}.json`);
+}
+
+async function readScreenCache(
+  udid: string,
+  sessionId: string,
+  pixelWidth: number,
+  pixelHeight: number,
+): Promise<{ width: number; height: number } | undefined> {
+  try {
+    const parsed = JSON.parse(
+      await readFile(screenCachePath(udid), "utf8"),
+    ) as Partial<ScreenCache>;
+    if (
+      parsed &&
+      parsed.sessionId === sessionId &&
+      parsed.pixelWidth === pixelWidth &&
+      parsed.pixelHeight === pixelHeight &&
+      typeof parsed.width === "number" &&
+      typeof parsed.height === "number" &&
+      Number.isFinite(parsed.width) &&
+      Number.isFinite(parsed.height) &&
+      parsed.width > 0 &&
+      parsed.height > 0
+    ) {
+      return { width: parsed.width, height: parsed.height };
+    }
+  } catch {
+    // Missing or unreadable cache falls back to /window/size.
+  }
+  return undefined;
+}
+
+async function writeScreenCache(udid: string, entry: ScreenCache): Promise<void> {
+  if (
+    !Number.isFinite(entry.width) ||
+    !Number.isFinite(entry.height) ||
+    entry.width <= 0 ||
+    entry.height <= 0
+  ) {
+    return;
+  }
+  try {
+    await mkdir(iosCacheRoot(), { recursive: true });
+    await writeAtomic(screenCachePath(udid), Buffer.from(JSON.stringify(entry), "utf8"));
+  } catch {
+    // Cache persistence is best-effort.
+  }
+}
+
+async function saveJpeg(file: string, input: string | Uint8Array) {
+  let bytes: Uint8Array = typeof input === "string" ? Buffer.from(input, "base64") : input;
   const path = resolve(file);
   const folder = await mkdtemp(join(dirname(path), ".agent-phone-shot-"));
   try {
@@ -698,15 +823,31 @@ export class IPhone implements Phone {
       if (!file) throw new Error("invalid_remote_path");
       const session = await this.ensureSession();
       if (session.kind === "direct") {
-        const { width, height } = (
-          await session.client.request<{ width: number; height: number }>(
-            "GET",
-            `${session.prefix}/window/size`,
-          )
-        ).value;
         const encoded = (await session.client.request<string>("GET", "/screenshot")).value;
-        const image = await saveJpeg(file, encoded);
-        return { ...image, points: { width, height } };
+        const rawBytes = Buffer.from(encoded, "base64");
+        const dims = readImageDimensions(rawBytes);
+        const cached = dims
+          ? await readScreenCache(this.udid, session.sessionId, dims.width, dims.height)
+          : undefined;
+        const points =
+          cached ??
+          (
+            await session.client.request<{ width: number; height: number }>(
+              "GET",
+              `${session.prefix}/window/size`,
+            )
+          ).value;
+        const image = await saveJpeg(file, rawBytes);
+        if (!cached && dims) {
+          await writeScreenCache(this.udid, {
+            sessionId: session.sessionId,
+            width: points.width,
+            height: points.height,
+            pixelWidth: dims.width,
+            pixelHeight: dims.height,
+          });
+        }
+        return { ...image, points: { width: points.width, height: points.height } };
       }
       const { width, height } = await request<{ width: number; height: number }>(
         `${session.endpoint}/window/rect`,

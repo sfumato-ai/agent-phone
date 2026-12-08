@@ -9,6 +9,7 @@ import {
   buildIosCapabilities,
   IPhone,
   parseWdaSourceTree,
+  readImageDimensions,
   resolveIosKey,
   type UiControl,
   validateIosRemotePath,
@@ -1292,6 +1293,148 @@ test("direct WDA falls back cleanly to /elements when /source returns 404", asyn
     );
   } finally {
     await usbPhone.close();
+    await mockWda.stop();
+  }
+});
+
+function makeJpegWithDimensions(width: number, height: number): Buffer {
+  // Minimal valid JPEG with APP0 + SOF0 carrying width/height and SOI/EOI markers.
+  return Buffer.from([
+    0xff,
+    0xd8, // SOI
+    0xff,
+    0xe0, // APP0
+    0x00,
+    0x04,
+    0x00,
+    0x00,
+    0xff,
+    0xc0, // SOF0
+    0x00,
+    0x0b, // length = 11
+    0x08, // precision
+    (height >> 8) & 0xff,
+    height & 0xff,
+    (width >> 8) & 0xff,
+    width & 0xff,
+    0x01,
+    0x01,
+    0x11,
+    0x00,
+    0xff,
+    0xd9, // EOI
+  ]);
+}
+
+test("direct WDA screenshot caches window points per session and pixel dimensions and invalidates on rotation or new session", async () => {
+  const portraitJpeg = makeJpegWithDimensions(828, 1792);
+  const landscapeJpeg = makeJpegWithDimensions(1792, 828);
+  const samplePng = Buffer.from(
+    "iVBORw0KGgoAAAANSUhEUgAAAAIAAAACCAIAAAD91JpzAAAAFklEQVQI12P8z8DAwMDAxMDAwMDAAAANHQEDK+mmyAAAAABJRU5ErkJggg==",
+    "base64",
+  );
+
+  expect(readImageDimensions(portraitJpeg)).toEqual({ width: 828, height: 1792 });
+  expect(readImageDimensions(landscapeJpeg)).toEqual({ width: 1792, height: 828 });
+  expect(readImageDimensions(samplePng)).toEqual({ width: 2, height: 2 });
+  expect(readImageDimensions(Buffer.from([0xff, 0xd8, 0xff, 0xe0, 0xff, 0xd9]))).toBeUndefined();
+
+  const udid = "00008110-0012345678900022";
+  const sockPath = join(cache, "usbmuxd-shot-cache");
+  let sessionId = "wda-shot-1";
+  let currentShot = portraitJpeg;
+  let currentPoints = { width: 414, height: 896 };
+
+  const mockWda = await startMockUsbmuxWda(sockPath, udid, ({ method, path }) => {
+    if (method === "GET" && path === "/status") {
+      return { sessionId, value: { ready: true } };
+    }
+    if (method === "GET" && path === "/screenshot") {
+      return { value: currentShot.toString("base64") };
+    }
+    if (method === "GET" && path === `/session/${sessionId}/window/size`) {
+      return { value: currentPoints };
+    }
+    throw new Error(`Unexpected WDA call: ${method} ${path}`);
+  });
+
+  process.env.AGENT_PHONE_USBMUX_SOCKET = sockPath;
+  const windowSizeCalls = () => mockWda.wdaCalls.filter((c) => c.path.endsWith("/window/size"));
+
+  try {
+    // 1. First CLI invocation fetches /window/size and populates the cache.
+    const shot1 = join(cache, "shot1.jpg");
+    const p1 = new IPhone(udid, true);
+    try {
+      expect(await p1.drive("screenshot", [shot1], undefined, beforeInput)).toEqual({
+        path: shot1,
+        bytes: portraitJpeg.length,
+        points: { width: 414, height: 896 },
+      });
+    } finally {
+      await p1.close();
+    }
+    expect(windowSizeCalls()).toHaveLength(1);
+
+    // 2. Second IPhone instance with same sessionId & pixel dims skips /window/size completely.
+    const shot2 = join(cache, "shot2.jpg");
+    const p2 = new IPhone(udid, true);
+    try {
+      expect(await p2.drive("screenshot", [shot2], undefined, beforeInput)).toEqual({
+        path: shot2,
+        bytes: portraitJpeg.length,
+        points: { width: 414, height: 896 },
+      });
+    } finally {
+      await p2.close();
+    }
+    expect(windowSizeCalls()).toHaveLength(1);
+
+    // 3. Screen rotation changes pixel dimensions -> cache misses and re-fetches /window/size.
+    currentShot = landscapeJpeg;
+    currentPoints = { width: 896, height: 414 };
+    const shot3 = join(cache, "shot3.jpg");
+    const p3 = new IPhone(udid, true);
+    try {
+      expect(await p3.drive("screenshot", [shot3], undefined, beforeInput)).toEqual({
+        path: shot3,
+        bytes: landscapeJpeg.length,
+        points: { width: 896, height: 414 },
+      });
+    } finally {
+      await p3.close();
+    }
+    expect(windowSizeCalls()).toHaveLength(2);
+
+    // 4. Subsequent landscape call hits the updated cache.
+    const shot4 = join(cache, "shot4.jpg");
+    const p4 = new IPhone(udid, true);
+    try {
+      expect(await p4.drive("screenshot", [shot4], undefined, beforeInput)).toEqual({
+        path: shot4,
+        bytes: landscapeJpeg.length,
+        points: { width: 896, height: 414 },
+      });
+    } finally {
+      await p4.close();
+    }
+    expect(windowSizeCalls()).toHaveLength(2);
+
+    // 5. New WDA sessionId invalidates the cache even with identical pixel dimensions.
+    sessionId = "wda-shot-2";
+    const shot5 = join(cache, "shot5.jpg");
+    const p5 = new IPhone(udid, true);
+    try {
+      expect(await p5.drive("screenshot", [shot5], undefined, beforeInput)).toEqual({
+        path: shot5,
+        bytes: landscapeJpeg.length,
+        points: { width: 896, height: 414 },
+      });
+    } finally {
+      await p5.close();
+    }
+    expect(windowSizeCalls()).toHaveLength(3);
+  } finally {
     await mockWda.stop();
   }
 });
