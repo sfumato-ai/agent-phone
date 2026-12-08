@@ -312,6 +312,7 @@ test("listAllDevices falls back to Apple devices when ADB is unreachable and iso
         AGENT_PHONE_ADB_HOST: "127.0.0.1",
         AGENT_PHONE_ADB_PORT: "1",
         DEVELOPER_DIR: "/Library/Developer/CommandLineTools",
+        AGENT_PHONE_USBMUX_SOCKET: join(folder, "missing-usbmuxd"),
       },
     ),
   ).rejects.toThrow();
@@ -409,6 +410,103 @@ test("listAllDevices uses usbmuxd fast path for non-probe USB iOS checks and fal
       { AGENT_PHONE_USBMUX_SOCKET: join(folder, "missing-usbmuxd") },
     );
     expect(noSocketFallback).toHaveLength(4);
+  } finally {
+    await new Promise<void>((resolve) => muxServer.close(() => resolve()));
+  }
+});
+
+test("non-Xcode hosts discover attached USB iPhones via usbmuxd and return [] when socket is absent", async () => {
+  const sockPath = join(folder, "usbmuxd-non-xcode");
+  const muxServer = await new Promise<ReturnType<typeof createServer>>((resolve, reject) => {
+    const server = createServer((client) => {
+      let buffer: Buffer = Buffer.alloc(0);
+      client.on("data", (chunk: Buffer) => {
+        buffer = buffer.length ? Buffer.concat([buffer, chunk]) : chunk;
+        if (buffer.length < 16) return;
+        const total = buffer.readUInt32LE(0);
+        if (buffer.length < total) return;
+        const tag = buffer.readUInt32LE(12);
+        const request = usbmux.parseXmlPlist(buffer.subarray(16, total).toString("utf8")) as Record<
+          string,
+          unknown
+        >;
+        buffer = Buffer.alloc(0);
+        if (request.MessageType === "ListDevices") {
+          const xml = [
+            '<?xml version="1.0" encoding="UTF-8"?>',
+            '<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">',
+            '<plist version="1.0"><dict><key>DeviceList</key><array><dict><key>DeviceID</key><integer>3</integer><key>Properties</key><dict><key>ConnectionType</key><string>USB</string><key>DeviceID</key><integer>3</integer><key>SerialNumber</key><string>00008020-00063DD81AB9002E</string></dict></dict></array></dict></plist>',
+          ].join("\n");
+          const body = Buffer.from(xml, "utf8");
+          const header = Buffer.alloc(16);
+          header.writeUInt32LE(16 + body.length, 0);
+          header.writeUInt32LE(1, 4);
+          header.writeUInt32LE(8, 8);
+          header.writeUInt32LE(tag, 12);
+          client.write(Buffer.concat([header, body]));
+        }
+      });
+    });
+    server.on("error", reject);
+    server.listen(sockPath, () => resolve(server));
+  });
+
+  const nonXcodeEnv = {
+    DEVELOPER_DIR: "/Library/Developer/CommandLineTools",
+    AGENT_PHONE_USBMUX_SOCKET: sockPath,
+    AGENT_PHONE_ADB_HOST: "127.0.0.1",
+    AGENT_PHONE_ADB_PORT: "1",
+  };
+  const expectedDevice = [
+    {
+      serial: "ios:00008020-00063DD81AB9002E",
+      name: "",
+      model: "iPhone",
+      platform: "ios",
+      kind: "usb",
+      osVersion: "",
+      state: "device",
+    },
+  ];
+
+  try {
+    expect(
+      await runScript(
+        'import * as appleDevices from "./src/apple-devices"; console.log(JSON.stringify(await appleDevices.list()))',
+        nonXcodeEnv,
+      ),
+    ).toEqual(expectedDevice);
+
+    expect(
+      await runScript(
+        'import * as appleDevices from "./src/apple-devices"; console.log(JSON.stringify(await appleDevices.list("usb")))',
+        nonXcodeEnv,
+      ),
+    ).toEqual(expectedDevice);
+
+    expect(
+      await runScript(
+        'import * as appleDevices from "./src/apple-devices"; console.log(JSON.stringify(await appleDevices.list("simulator")))',
+        nonXcodeEnv,
+      ),
+    ).toEqual([]);
+
+    expect(
+      await runScript(
+        'import { listAllDevices } from "./src/devices"; console.log(JSON.stringify(await listAllDevices(false)))',
+        nonXcodeEnv,
+      ),
+    ).toEqual(expectedDevice);
+
+    expect(
+      await runScript(
+        'import * as appleDevices from "./src/apple-devices"; console.log(JSON.stringify(await appleDevices.list()))',
+        {
+          ...nonXcodeEnv,
+          AGENT_PHONE_USBMUX_SOCKET: join(folder, "missing-usbmuxd"),
+        },
+      ),
+    ).toEqual([]);
   } finally {
     await new Promise<void>((resolve) => muxServer.close(() => resolve()));
   }

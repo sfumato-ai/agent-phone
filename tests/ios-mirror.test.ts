@@ -2493,3 +2493,282 @@ test("HID falls back seamlessly to WDA when unavailable or dropped mid-session a
     await mockMux.stop();
   }
 });
+
+test("macOS zero-WDA watch streams H.264, updates dimensions via getDisplayInfo, retries HID after CoreMediaIO reset, and routes Back/paste without WDA", async () => {
+  if (process.platform !== "darwin") return;
+
+  const udid = "00008110-00123456789000Z1";
+  const serial = `ios:${udid}`;
+
+  process.env.AGENT_PHONE_USBMUX_SOCKET = join(cacheDir, "missing-usbmuxd");
+  process.env.AGENT_PHONE_APPIUM_URL = "http://127.0.0.1:1";
+  process.env.AGENT_PHONE_IOS_DIRECT = "1";
+  process.env.AGENT_PHONE_IOS_CAPTURE = "1";
+  process.env.AGENT_PHONE_IOS_AUTOSTART = "0";
+  process.env.AGENT_PHONE_IOS_HID = "1";
+
+  const mockHid = createMockHidClient();
+  let hidConnectAttempts = 0;
+  const hidConnectSpy = spyOn(iosHid, "connect").mockImplementation(async () => {
+    hidConnectAttempts += 1;
+    if (hidConnectAttempts === 1) {
+      throw new Error("utun_reset_after_coremediaio");
+    }
+    return mockHid.client;
+  });
+  const displayInfoSpy = spyOn(iosHid, "getDisplayInfo").mockResolvedValue({
+    nativeWidth: 1179,
+    nativeHeight: 2556,
+    width: 393,
+    height: 852,
+    pointScale: 3,
+    screenOn: true,
+  });
+  const pastedTexts: string[] = [];
+  const pasteboardSpy = spyOn(iosHid, "setPasteboardText").mockImplementation(
+    async (_targetUdid, text) => {
+      pastedTexts.push(text);
+    },
+  );
+  const stderrLines: string[] = [];
+  const stderrSpy = spyOn(process.stderr, "write").mockImplementation((chunk) => {
+    stderrLines.push(String(chunk));
+    return true;
+  });
+
+  let releaseCapture: ((value: boolean) => void) | undefined;
+  const streamSpy = spyOn(iosCapture, "streamH264").mockImplementation(async (options) => {
+    options.onHeader({ width: 1179, height: 2556 });
+    const header = new Uint8Array(12);
+    new DataView(header.buffer).setBigUint64(0, PACKET_FLAG_CONFIG | PACKET_FLAG_KEY_FRAME, false);
+    new DataView(header.buffer).setUint32(8, 4, false);
+    options.onPacket({
+      kind: "frame",
+      header,
+      payload: new Uint8Array([0x00, 0x00, 0x00, 0x01]),
+      config: true,
+      keyframe: true,
+    });
+    return new Promise<boolean>((resolve) => {
+      releaseCapture = resolve;
+      options.signal.addEventListener("abort", () => resolve(true), { once: true });
+    });
+  });
+
+  try {
+    const events: MirrorEvent[] = [];
+    const unsubscribe = iosMirror.subscribe(serial, (event) => events.push(event));
+
+    await waitFor(
+      () =>
+        hidConnectAttempts === 2 &&
+        events.some(
+          (event) =>
+            event.kind === "meta" &&
+            event.codec === "h264" &&
+            event.deviceWidth === 393 &&
+            event.deviceHeight === 852,
+        ),
+      4_000,
+    );
+    await Bun.sleep(20);
+
+    expect(stderrLines.some((line) => line.includes("ios.mirror.input.failed"))).toBe(false);
+
+    iosMirror.sendInput(serial, {
+      kind: "touch",
+      action: "down",
+      x: 100,
+      y: 200,
+      width: 393,
+      height: 852,
+    });
+    iosMirror.sendInput(serial, {
+      kind: "touch",
+      action: "move",
+      x: 200,
+      y: 300,
+      width: 393,
+      height: 852,
+    });
+    iosMirror.sendInput(serial, {
+      kind: "touch",
+      action: "up",
+      x: 200,
+      y: 300,
+      width: 393,
+      height: 852,
+    });
+    iosMirror.sendInput(serial, { kind: "key", action: "down", keycode: 3, meta: 0 });
+    iosMirror.sendInput(serial, { kind: "key", action: "down", keycode: 4, meta: 0 });
+    iosMirror.sendInput(serial, { kind: "paste", text: "Zero-WDA paste" });
+
+    await waitFor(() => pastedTexts.length === 1);
+    expect(pastedTexts).toEqual(["Zero-WDA paste"]);
+    expect(
+      mockHid.events.some(
+        (event) =>
+          event.kind === "drag" &&
+          event.startX === 0.02 &&
+          event.startY === 0.5 &&
+          event.endX === 0.8 &&
+          event.endY === 0.5 &&
+          event.steps === 10 &&
+          event.durationMs === 160,
+      ),
+    ).toBe(true);
+    expect(mockHid.events.some((event) => event.kind === "button" && event.name === "home")).toBe(
+      true,
+    );
+    expect(stderrLines.some((line) => line.includes("ios.mirror.input.failed"))).toBe(false);
+
+    unsubscribe();
+    expect(mockHid.closeCount()).toBe(1);
+  } finally {
+    releaseCapture?.(true);
+    streamSpy.mockRestore();
+    hidConnectSpy.mockRestore();
+    displayInfoSpy.mockRestore();
+    pasteboardSpy.mockRestore();
+    stderrSpy.mockRestore();
+    iosMirror.stopAll();
+  }
+});
+
+test("zero-WDA fallback watch streams CoreDevice ScreenCapture PNG frames + IndigoHID + Pasteboard with WDA disabled", async () => {
+  const udid = "00008110-00123456789000Z2";
+  const serial = `ios:${udid}`;
+
+  process.env.AGENT_PHONE_USBMUX_SOCKET = join(cacheDir, "missing-usbmuxd");
+  process.env.AGENT_PHONE_APPIUM_URL = "http://127.0.0.1:1";
+  process.env.AGENT_PHONE_IOS_DIRECT = "1";
+  process.env.AGENT_PHONE_IOS_CAPTURE = "0";
+  process.env.AGENT_PHONE_IOS_AUTOSTART = "0";
+  process.env.AGENT_PHONE_IOS_HID = "1";
+
+  const mockHid = createMockHidClient();
+  let captureOpen = true;
+  let captureCloseCount = 0;
+  let captureCalls = 0;
+
+  const openScreenCaptureSpy = spyOn(iosHid, "openScreenCapture").mockResolvedValue({
+    get isOpen() {
+      return captureOpen;
+    },
+    async capture() {
+      captureCalls += 1;
+      return new Uint8Array(PNG_FRAME);
+    },
+    close() {
+      if (!captureOpen) return;
+      captureOpen = false;
+      captureCloseCount += 1;
+    },
+  });
+  const displayInfoSpy = spyOn(iosHid, "getDisplayInfo").mockResolvedValue({
+    nativeWidth: 828,
+    nativeHeight: 1792,
+    width: 414,
+    height: 896,
+    pointScale: 2,
+    screenOn: true,
+  });
+  const hidConnectSpy = spyOn(iosHid, "connect").mockResolvedValue(mockHid.client);
+  const pastedTexts: string[] = [];
+  const pasteboardSpy = spyOn(iosHid, "setPasteboardText").mockImplementation(
+    async (_targetUdid, text) => {
+      pastedTexts.push(text);
+    },
+  );
+
+  try {
+    const events: MirrorEvent[] = [];
+    const unsubscribe = iosMirror.subscribe(serial, (event) => events.push(event));
+
+    await waitFor(
+      () =>
+        events.filter((event) => event.kind === "frame").length >= 2 &&
+        hidConnectSpy.mock.calls.length === 1,
+    );
+
+    expect(events[0]).toEqual({
+      kind: "meta",
+      codec: "jpeg",
+      width: 828,
+      height: 1792,
+      deviceWidth: 414,
+      deviceHeight: 896,
+    });
+    const firstFrame = events[1];
+    expect(firstFrame?.kind).toBe("frame");
+    if (firstFrame?.kind === "frame") {
+      expect(firstFrame.payload).toEqual(new Uint8Array(PNG_FRAME));
+    }
+    expect(captureCalls).toBeGreaterThanOrEqual(2);
+
+    iosMirror.sendInput(serial, {
+      kind: "touch",
+      action: "down",
+      x: 207,
+      y: 448,
+      width: 414,
+      height: 896,
+    });
+    iosMirror.sendInput(serial, {
+      kind: "touch",
+      action: "move",
+      x: 207,
+      y: 300,
+      width: 414,
+      height: 896,
+    });
+    iosMirror.sendInput(serial, {
+      kind: "touch",
+      action: "up",
+      x: 207,
+      y: 300,
+      width: 414,
+      height: 896,
+    });
+    iosMirror.sendInput(serial, {
+      kind: "scroll",
+      x: 207,
+      y: 448,
+      width: 414,
+      height: 896,
+      hScroll: 0,
+      vScroll: -1,
+    });
+    for (const keycode of [3, 187, 223, 4]) {
+      iosMirror.sendInput(serial, { kind: "key", action: "down", keycode, meta: 0 });
+    }
+    iosMirror.sendInput(serial, { kind: "paste", text: "Pi Zero-WDA" });
+
+    await waitFor(() => pastedTexts.length === 1);
+    expect(pastedTexts).toEqual(["Pi Zero-WDA"]);
+    expect(
+      mockHid.events.filter((event) => event.kind === "button").map((event) => event.name),
+    ).toEqual(["home", "appSwitcher", "lock"]);
+    expect(
+      mockHid.events.some(
+        (event) =>
+          event.kind === "drag" &&
+          event.startX === 0.02 &&
+          event.endX === 0.8 &&
+          event.steps === 10 &&
+          event.durationMs === 160,
+      ),
+    ).toBe(true);
+    expect(events.some((event) => event.kind === "error")).toBe(false);
+
+    unsubscribe();
+    expect(captureCloseCount).toBe(1);
+    expect(mockHid.closeCount()).toBe(1);
+  } finally {
+    openScreenCaptureSpy.mockRestore();
+    displayInfoSpy.mockRestore();
+    hidConnectSpy.mockRestore();
+    pasteboardSpy.mockRestore();
+    iosMirror.stopAll();
+  }
+});

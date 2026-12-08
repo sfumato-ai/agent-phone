@@ -8,6 +8,7 @@ import * as iosHid from "./ios-hid";
 import type {
   IosHidClient,
   IosPorts,
+  IosScreenCaptureClient,
   MirrorEvent,
   MirrorInput,
   MirrorPacket,
@@ -38,8 +39,12 @@ const HID_TAP_MIN_HOLD_MS = 25;
 const HID_TAP_HOLD_MS = 30;
 const HID_SCROLL_STEPS = 6;
 const HID_SCROLL_DURATION_MS = 90;
+const HID_BACK_SWIPE_STEPS = 10;
+const HID_BACK_SWIPE_DURATION_MS = 160;
 const HID_BOTTOM_BAR_THRESHOLD = 0.96;
 const HID_HOME_SWIPE_MIN_DELTA = 0.08;
+const HID_INITIAL_RETRY_DELAYS_MS = [600, 1_500, 2_500] as const;
+const COREDEVICE_CAPTURE_MIN_INTERVAL_MS = 16;
 const META_SHIFT_ON = 1;
 const META_ALT_ON = 2;
 const META_CTRL_ON = 4096;
@@ -112,6 +117,7 @@ type PendingScroll = {
 type PendingText = {
   text: string;
   fallbackPasteboard: boolean;
+  isPaste: boolean;
 };
 
 type DirectWdaConnection = {
@@ -139,9 +145,10 @@ type ReadyControl = {
 type StreamingState = {
   phase: "streaming";
   abort: AbortController;
-  getTransport: () => Promise<MirrorTransport>;
+  getTransport: () => Promise<MirrorTransport | undefined>;
   deviceWidth: number;
   deviceHeight: number;
+  dimensionsAuthoritative?: boolean;
   hidUdid?: string;
   hid?: IosHidClient;
   hidReconnectPromise?: Promise<void>;
@@ -169,6 +176,7 @@ type IosMirrorHub = {
   keyframe?: FramePacket;
   tailFrames: FramePacket[];
   directClient?: WdaClient;
+  screenCapture?: IosScreenCaptureClient;
   endpoint?: string;
   sessionDeleted: boolean;
 };
@@ -787,26 +795,36 @@ function startHidConnection(
   state: StreamingState,
   udid: string,
   isReconnect: boolean,
+  onConnected?: () => void,
 ): void {
-  const promise = iosHid
-    .connect(udid, state.abort.signal)
-    .then((client) => {
-      if (hub.state !== state || state.abort.signal.aborted) {
-        client.close();
+  const retryDelays = isReconnect ? [] : HID_INITIAL_RETRY_DELAYS_MS;
+  const promise = (async () => {
+    for (let attempt = 0; attempt <= retryDelays.length; attempt++) {
+      if (attempt > 0) {
+        // [NOTE] CoreMediaIO USB config switching briefly tears down utun6 for ~1-2s; retrying recovers IndigoHID without restarting watch.
+        await abortableSleep(retryDelays[attempt - 1] ?? 0, state.abort.signal);
+      }
+      if (hub.state !== state || state.abort.signal.aborted) return;
+      try {
+        const client = await iosHid.connect(udid, state.abort.signal);
+        if (hub.state !== state || state.abort.signal.aborted) {
+          client.close();
+          return;
+        }
+        if (state.hid && state.hid !== client) {
+          state.hid.close();
+        }
+        state.hid = client;
+        state.hidReconnectAttempted = false;
+        onConnected?.();
         return;
-      }
-      if (state.hid && state.hid !== client) {
-        state.hid.close();
-      }
-      state.hid = client;
-      state.hidReconnectAttempted = false;
-    })
-    .catch(() => {})
-    .finally(() => {
-      if (isReconnect && state.hidReconnectPromise === promise) {
-        state.hidReconnectPromise = undefined;
-      }
-    });
+      } catch {}
+    }
+  })().finally(() => {
+    if (isReconnect && state.hidReconnectPromise === promise) {
+      state.hidReconnectPromise = undefined;
+    }
+  });
   if (isReconnect) {
     state.hidReconnectPromise = promise;
   }
@@ -831,10 +849,10 @@ function getActiveHid(hub: IosMirrorHub, state: StreamingState): IosHidClient | 
   return undefined;
 }
 
-function enqueueInput(
+function enqueueControl(
   serial: string,
   hub: IosMirrorHub,
-  task: (transport: MirrorTransport, signal: AbortSignal) => Promise<void>,
+  task: (transport: MirrorTransport | undefined, signal: AbortSignal) => Promise<void>,
 ): boolean {
   if (hub.state.phase !== "streaming") return false;
   const state = hub.state;
@@ -853,6 +871,17 @@ function enqueueInput(
       logMirrorInputError(serial, error);
     });
   return true;
+}
+
+function enqueueInput(
+  serial: string,
+  hub: IosMirrorHub,
+  task: (transport: MirrorTransport, signal: AbortSignal) => Promise<void>,
+): boolean {
+  return enqueueControl(serial, hub, async (transport, signal) => {
+    if (!transport) return;
+    await task(transport, signal);
+  });
 }
 
 function enqueueHidOrWda(
@@ -879,7 +908,7 @@ function enqueueHidOrWda(
         }
       }
       const transport = await state.getTransport();
-      if (hub.state !== state || state.abort.signal.aborted) return;
+      if (!transport || hub.state !== state || state.abort.signal.aborted) return;
       await wdaTask(transport, state.abort.signal);
     })
     .catch((error) => {
@@ -985,23 +1014,35 @@ function enqueueTextInput(
   state: StreamingState,
   text: string,
   fallbackPasteboard: boolean,
+  isPaste: boolean,
 ): boolean {
   if (state.pendingText) {
     state.pendingText.text += text;
     state.pendingText.fallbackPasteboard =
       state.pendingText.fallbackPasteboard || fallbackPasteboard;
+    state.pendingText.isPaste = state.pendingText.isPaste || isPaste;
   } else {
-    state.pendingText = { text, fallbackPasteboard };
+    state.pendingText = { text, fallbackPasteboard, isPaste };
   }
   if (state.textScheduled) return true;
   const batch = state.pendingText;
-  const enqueued = enqueueInput(serial, hub, async (transport, signal) => {
+  const enqueued = enqueueControl(serial, hub, async (transport, signal) => {
     if (state.pendingText === batch) {
       state.pendingText = undefined;
       state.textScheduled = false;
     }
     if (!batch.text) return;
-    await sendTextInput(transport, batch.text, batch.fallbackPasteboard, signal);
+    if (transport) {
+      try {
+        await sendTextInput(transport, batch.text, batch.fallbackPasteboard, signal);
+        return;
+      } catch (error) {
+        if (!batch.isPaste || !state.hidUdid || signal.aborted) throw error;
+      }
+    }
+    if (batch.isPaste && state.hidUdid) {
+      await iosHid.setPasteboardText(state.hidUdid, batch.text, signal);
+    }
   });
   if (enqueued) {
     state.pendingText = batch;
@@ -1303,7 +1344,7 @@ export function sendInput(serial: string, input: MirrorInput): boolean {
             }
           }
           const transport = await state.getTransport();
-          if (hub.state !== state || state.abort.signal.aborted) return;
+          if (!transport || hub.state !== state || state.abort.signal.aborted) return;
           await sendSwipeActions(
             transport,
             segment.startX,
@@ -1323,11 +1364,22 @@ export function sendInput(serial: string, input: MirrorInput): boolean {
     case "key": {
       if (input.action !== "down") return true;
       if (input.keycode === 4) {
-        return enqueueInput(serial, hub, (transport, signal) =>
-          sendBack(transport, state.deviceWidth, state.deviceHeight, signal, () =>
-            getActiveHid(hub, state),
-          ),
-        );
+        return enqueueControl(serial, hub, async (transport, signal) => {
+          if (transport) {
+            await sendBack(transport, state.deviceWidth, state.deviceHeight, signal, () =>
+              getActiveHid(hub, state),
+            );
+            return;
+          }
+          const hid = getActiveHid(hub, state);
+          if (hid) {
+            await hid.drag(0.02, 0.5, 0.8, 0.5, {
+              steps: HID_BACK_SWIPE_STEPS,
+              durationMs: HID_BACK_SWIPE_DURATION_MS,
+              signal,
+            });
+          }
+        });
       }
       if (input.keycode === 187) {
         return enqueueHidOrWda(
@@ -1359,14 +1411,14 @@ export function sendInput(serial: string, input: MirrorInput): boolean {
       }
       const text = keycodeToText(input.keycode, input.meta);
       if (text !== null) {
-        return enqueueTextInput(serial, hub, state, text, false);
+        return enqueueTextInput(serial, hub, state, text, false, false);
       }
       return true;
     }
     case "text":
     case "paste": {
       if (!input.text) return true;
-      return enqueueTextInput(serial, hub, state, input.text, true);
+      return enqueueTextInput(serial, hub, state, input.text, true, input.kind === "paste");
     }
   }
 }
@@ -1461,6 +1513,10 @@ function closeHub(serial: string, hub: IosMirrorHub): void {
   if (hub.directClient) {
     hub.directClient.close();
     hub.directClient = undefined;
+  }
+  if (hub.screenCapture) {
+    hub.screenCapture.close();
+    hub.screenCapture = undefined;
   }
   deleteSessionOnce(hub);
   if (hubs.get(serial) === hub) hubs.delete(serial);
@@ -1771,6 +1827,108 @@ async function startDirectMirror(
   }
 }
 
+function buildDirectControl(
+  hub: IosMirrorHub,
+  udid: string,
+  physical: boolean,
+  directStart: DirectMirrorStart,
+  abort: AbortController,
+): ReadyControl {
+  let reconnectInFlight:
+    | { promise: Promise<DirectWdaConnection>; forceNewSession: boolean }
+    | undefined;
+  const transport: MirrorTransport = {
+    kind: "direct",
+    client: directStart.client,
+    prefix: directStart.prefix,
+    wdaLocalPort: directStart.ports.wdaLocalPort,
+    reconnect: (forceNewSession = false) => {
+      if (isClosed(hub) || abort.signal.aborted) {
+        return Promise.reject(new Error("hub_closed"));
+      }
+      if (reconnectInFlight && (!forceNewSession || reconnectInFlight.forceNewSession)) {
+        return reconnectInFlight.promise;
+      }
+      const priorReconnect = reconnectInFlight?.promise;
+      const promise = (async () => {
+        if (priorReconnect) await priorReconnect.catch(() => {});
+        if (isClosed(hub) || abort.signal.aborted) throw new Error("hub_closed");
+        const previousClient = hub.directClient;
+        hub.directClient = undefined;
+        previousClient?.close();
+        try {
+          return await connectDirectWda(
+            hub,
+            udid,
+            physical,
+            directStart.ports.wdaLocalPort,
+            forceNewSession,
+          );
+        } catch (error) {
+          if (isClosed(hub) || abort.signal.aborted || !env.iosAutostartEnabled()) {
+            throw error;
+          }
+          const started = await wdaRunner.ensureRunning(udid, physical, directStart.ports, {
+            signal: abort.signal,
+          });
+          if (isClosed(hub) || abort.signal.aborted) {
+            throw new Error("hub_closed");
+          }
+          if (!started) {
+            throw error;
+          }
+          return connectDirectWda(
+            hub,
+            udid,
+            physical,
+            directStart.ports.wdaLocalPort,
+            forceNewSession,
+          );
+        }
+      })().finally(() => {
+        if (reconnectInFlight?.promise === promise) {
+          reconnectInFlight = undefined;
+        }
+      });
+      reconnectInFlight = { promise, forceNewSession };
+      return promise;
+    },
+  };
+  return {
+    transport,
+    deviceWidth: directStart.deviceWidth,
+    deviceHeight: directStart.deviceHeight,
+    streamJpegSource: (startMs) =>
+      streamDirectMjpeg(
+        hub,
+        udid,
+        physical,
+        directStart.ports.mjpegServerPort,
+        startMs,
+        abort.signal,
+      ),
+  };
+}
+
+async function tryFastDirectControl(
+  hub: IosMirrorHub,
+  udid: string,
+  physical: boolean,
+  abort: AbortController,
+): Promise<ReadyControl | undefined> {
+  if (!env.iosDirectEnabled()) return undefined;
+  try {
+    const direct = await startDirectMirror(hub, udid, physical);
+    if (isClosed(hub) || abort.signal.aborted) {
+      direct.client.close();
+      return undefined;
+    }
+    return buildDirectControl(hub, udid, physical, direct, abort);
+  } catch {
+    return undefined;
+  }
+}
+
 async function connectControl(
   hub: IosMirrorHub,
   udid: string,
@@ -1802,81 +1960,7 @@ async function connectControl(
 
   if (direct) {
     if (isClosed(hub) || abort.signal.aborted) throw new Error("hub_closed");
-    const directStart = direct;
-    let reconnectInFlight:
-      | { promise: Promise<DirectWdaConnection>; forceNewSession: boolean }
-      | undefined;
-    const transport: MirrorTransport = {
-      kind: "direct",
-      client: directStart.client,
-      prefix: directStart.prefix,
-      wdaLocalPort: directStart.ports.wdaLocalPort,
-      reconnect: (forceNewSession = false) => {
-        if (isClosed(hub) || abort.signal.aborted) {
-          return Promise.reject(new Error("hub_closed"));
-        }
-        if (reconnectInFlight && (!forceNewSession || reconnectInFlight.forceNewSession)) {
-          return reconnectInFlight.promise;
-        }
-        const priorReconnect = reconnectInFlight?.promise;
-        const promise = (async () => {
-          if (priorReconnect) await priorReconnect.catch(() => {});
-          if (isClosed(hub) || abort.signal.aborted) throw new Error("hub_closed");
-          const previousClient = hub.directClient;
-          hub.directClient = undefined;
-          previousClient?.close();
-          try {
-            return await connectDirectWda(
-              hub,
-              udid,
-              physical,
-              directStart.ports.wdaLocalPort,
-              forceNewSession,
-            );
-          } catch (error) {
-            if (isClosed(hub) || abort.signal.aborted || !env.iosAutostartEnabled()) {
-              throw error;
-            }
-            const started = await wdaRunner.ensureRunning(udid, physical, directStart.ports, {
-              signal: abort.signal,
-            });
-            if (isClosed(hub) || abort.signal.aborted) {
-              throw new Error("hub_closed");
-            }
-            if (!started) {
-              throw error;
-            }
-            return connectDirectWda(
-              hub,
-              udid,
-              physical,
-              directStart.ports.wdaLocalPort,
-              forceNewSession,
-            );
-          }
-        })().finally(() => {
-          if (reconnectInFlight?.promise === promise) {
-            reconnectInFlight = undefined;
-          }
-        });
-        reconnectInFlight = { promise, forceNewSession };
-        return promise;
-      },
-    };
-    return {
-      transport,
-      deviceWidth: directStart.deviceWidth,
-      deviceHeight: directStart.deviceHeight,
-      streamJpegSource: (startMs) =>
-        streamDirectMjpeg(
-          hub,
-          udid,
-          physical,
-          directStart.ports.mjpegServerPort,
-          startMs,
-          abort.signal,
-        ),
-    };
+    return buildDirectControl(hub, udid, physical, direct, abort);
   }
 
   const base = env.appiumUrl();
@@ -1936,6 +2020,77 @@ async function connectControl(
   };
 }
 
+function applyAuthoritativeDimensions(
+  hub: IosMirrorHub,
+  state: StreamingState,
+  deviceWidth: number,
+  deviceHeight: number,
+): void {
+  if (hub.state !== state || state.abort.signal.aborted) return;
+  const dimensionsChanged =
+    state.deviceWidth !== deviceWidth || state.deviceHeight !== deviceHeight;
+  state.deviceWidth = deviceWidth;
+  state.deviceHeight = deviceHeight;
+  state.dimensionsAuthoritative = true;
+  if (dimensionsChanged && hub.meta?.codec === "h264") {
+    const updatedMeta: MetaPacket = {
+      ...hub.meta,
+      deviceWidth,
+      deviceHeight,
+    };
+    hub.meta = updatedMeta;
+    broadcast(hub, updatedMeta);
+  }
+}
+
+async function streamCoreDeviceScreenshots(
+  hub: IosMirrorHub,
+  udid: string,
+  initialClient: IosScreenCaptureClient,
+  startMs: number,
+  signal: AbortSignal,
+): Promise<void> {
+  let client = initialClient;
+  hub.screenCapture = client;
+  let consecutiveErrors = 0;
+  try {
+    while (!isClosed(hub) && !signal.aborted) {
+      const started = performance.now();
+      try {
+        if (!client.isOpen) {
+          client.close();
+          client = await iosHid.openScreenCapture(udid, signal);
+          if (isClosed(hub) || signal.aborted) {
+            client.close();
+            return;
+          }
+          hub.screenCapture = client;
+        }
+        const frame = await client.capture(signal);
+        if (isClosed(hub) || signal.aborted) return;
+        if (isSupportedImage(frame)) {
+          consecutiveErrors = 0;
+          emitFrame(hub, frame, startMs);
+        }
+      } catch (error) {
+        if (isClosed(hub) || signal.aborted) return;
+        consecutiveErrors += 1;
+        client.close();
+        if (consecutiveErrors >= MAX_SCREENSHOT_ERRORS) throw error;
+        await abortableSleep(100, signal);
+        continue;
+      }
+      const waitMs = COREDEVICE_CAPTURE_MIN_INTERVAL_MS - (performance.now() - started);
+      if (waitMs > 0) await abortableSleep(waitMs, signal);
+    }
+  } finally {
+    if (hub.screenCapture === client) {
+      hub.screenCapture = undefined;
+    }
+    client.close();
+  }
+}
+
 async function runHub(serial: string, hub: IosMirrorHub): Promise<void> {
   if (hub.state.phase !== "starting") return;
   const abort = hub.state.abort;
@@ -1947,6 +2102,7 @@ async function runHub(serial: string, hub: IosMirrorHub): Promise<void> {
     }
 
     const physical = target.kind === "usb";
+    const hidEnabled = physical && env.iosHidEnabled();
     let controlReady: Promise<ReadyControl> | undefined;
     let streamingState: StreamingState | undefined;
 
@@ -1963,18 +2119,21 @@ async function runHub(serial: string, hub: IosMirrorHub): Promise<void> {
             const estimatedHeight = Math.max(1, Math.round(height / 2));
             const pendingControl = connectControl(hub, target.udid, physical, abort);
             controlReady = pendingControl;
+            const optionalControl = hidEnabled ? pendingControl.catch(() => undefined) : undefined;
             const nextState: StreamingState = {
               phase: "streaming",
               abort,
               getTransport: async () => {
-                const control = await pendingControl;
+                const control = await (optionalControl ?? pendingControl);
+                if (!control) return undefined;
                 nextState.deviceWidth = control.deviceWidth;
                 nextState.deviceHeight = control.deviceHeight;
+                nextState.dimensionsAuthoritative = true;
                 return control.transport;
               },
               deviceWidth: estimatedWidth,
               deviceHeight: estimatedHeight,
-              hidUdid: physical && env.iosHidEnabled() ? target.udid : undefined,
+              hidUdid: hidEnabled ? target.udid : undefined,
               hidReconnectAttempted: false,
               scrollScheduled: false,
               textScheduled: false,
@@ -1982,8 +2141,24 @@ async function runHub(serial: string, hub: IosMirrorHub): Promise<void> {
             };
             streamingState = nextState;
             hub.state = nextState;
+
+            const refreshDisplayInfo = () => {
+              if (!hidEnabled || hub.state !== nextState || abort.signal.aborted) return;
+              void iosHid
+                .getDisplayInfo(target.udid, abort.signal)
+                .then((display) => {
+                  applyAuthoritativeDimensions(hub, nextState, display.width, display.height);
+                })
+                .catch(() => {});
+            };
+
             if (nextState.hidUdid) {
-              startHidConnection(hub, nextState, nextState.hidUdid, false);
+              refreshDisplayInfo();
+              startHidConnection(hub, nextState, nextState.hidUdid, false, () => {
+                if (!nextState.dimensionsAuthoritative) {
+                  refreshDisplayInfo();
+                }
+              });
             }
 
             const meta: MetaPacket = {
@@ -1999,24 +2174,15 @@ async function runHub(serial: string, hub: IosMirrorHub): Promise<void> {
 
             void pendingControl
               .then((control) => {
-                if (hub.state !== nextState || abort.signal.aborted) return;
-                const dimensionsChanged =
-                  nextState.deviceWidth !== control.deviceWidth ||
-                  nextState.deviceHeight !== control.deviceHeight;
-                nextState.deviceWidth = control.deviceWidth;
-                nextState.deviceHeight = control.deviceHeight;
-                if (dimensionsChanged && hub.meta?.codec === "h264") {
-                  const updatedMeta: MetaPacket = {
-                    ...hub.meta,
-                    deviceWidth: control.deviceWidth,
-                    deviceHeight: control.deviceHeight,
-                  };
-                  hub.meta = updatedMeta;
-                  broadcast(hub, updatedMeta);
-                }
+                applyAuthoritativeDimensions(
+                  hub,
+                  nextState,
+                  control.deviceWidth,
+                  control.deviceHeight,
+                );
               })
               .catch((error) => {
-                if (!h264Active || isClosed(hub) || abort.signal.aborted) return;
+                if (hidEnabled || !h264Active || isClosed(hub) || abort.signal.aborted) return;
                 logMirrorInputError(serial, error);
               });
             return;
@@ -2042,9 +2208,96 @@ async function runHub(serial: string, hub: IosMirrorHub): Promise<void> {
       hub.tailFrames = [];
     }
 
-    const control = controlReady
-      ? await controlReady
-      : await connectControl(hub, target.udid, physical, abort);
+    let control: ReadyControl | undefined;
+    if (controlReady) {
+      control = hidEnabled ? await controlReady.catch(() => undefined) : await controlReady;
+    } else if (hidEnabled) {
+      control = await tryFastDirectControl(hub, target.udid, physical, abort);
+    }
+    if (isClosed(hub) || abort.signal.aborted) return;
+
+    if (!control && hidEnabled) {
+      const [captureClient, display] = await Promise.all([
+        iosHid.openScreenCapture(target.udid, abort.signal).catch(() => undefined),
+        iosHid.getDisplayInfo(target.udid, abort.signal).catch(() => undefined),
+      ]);
+      if (isClosed(hub) || abort.signal.aborted) {
+        captureClient?.close();
+        return;
+      }
+      if (captureClient) {
+        const startMs = performance.now();
+        let initialFrame: Uint8Array | undefined;
+        let frameWidth = display?.nativeWidth ?? 0;
+        let frameHeight = display?.nativeHeight ?? 0;
+        let deviceWidth = display?.width ?? 0;
+        let deviceHeight = display?.height ?? 0;
+        if (deviceWidth <= 0 || deviceHeight <= 0) {
+          try {
+            initialFrame = await captureClient.capture(abort.signal);
+            const dimensions = ios.readImageDimensions(initialFrame);
+            if (dimensions) {
+              frameWidth = dimensions.width;
+              frameHeight = dimensions.height;
+              deviceWidth = Math.max(1, Math.round(dimensions.width / 2));
+              deviceHeight = Math.max(1, Math.round(dimensions.height / 2));
+            }
+          } catch {}
+        }
+        if (isClosed(hub) || abort.signal.aborted) {
+          captureClient.close();
+          return;
+        }
+        if (deviceWidth <= 0 || deviceHeight <= 0) {
+          frameWidth = 828;
+          frameHeight = 1792;
+          deviceWidth = 414;
+          deviceHeight = 896;
+        }
+        if (!streamingState) {
+          streamingState = {
+            phase: "streaming",
+            abort,
+            getTransport: () => Promise.resolve(undefined),
+            deviceWidth,
+            deviceHeight,
+            dimensionsAuthoritative: display !== undefined,
+            hidUdid: target.udid,
+            hidReconnectAttempted: false,
+            scrollScheduled: false,
+            textScheduled: false,
+            inputChain: Promise.resolve(),
+          };
+          hub.state = streamingState;
+          startHidConnection(hub, streamingState, target.udid, false);
+        } else if (display !== undefined || !streamingState.dimensionsAuthoritative) {
+          streamingState.deviceWidth = deviceWidth;
+          streamingState.deviceHeight = deviceHeight;
+          streamingState.dimensionsAuthoritative = display !== undefined;
+        }
+
+        const meta: MetaPacket = {
+          kind: "meta",
+          codec: "jpeg",
+          width: frameWidth,
+          height: frameHeight,
+          deviceWidth: streamingState.deviceWidth,
+          deviceHeight: streamingState.deviceHeight,
+        };
+        hub.meta = meta;
+        broadcast(hub, meta);
+
+        if (initialFrame && isSupportedImage(initialFrame)) {
+          emitFrame(hub, initialFrame, startMs);
+        }
+        await streamCoreDeviceScreenshots(hub, target.udid, captureClient, startMs, abort.signal);
+        return;
+      }
+    }
+
+    if (!control) {
+      control = await connectControl(hub, target.udid, physical, abort);
+    }
     if (isClosed(hub) || abort.signal.aborted) return;
 
     if (!streamingState) {
@@ -2054,7 +2307,8 @@ async function runHub(serial: string, hub: IosMirrorHub): Promise<void> {
         getTransport: () => Promise.resolve(control.transport),
         deviceWidth: control.deviceWidth,
         deviceHeight: control.deviceHeight,
-        hidUdid: physical && env.iosHidEnabled() ? target.udid : undefined,
+        dimensionsAuthoritative: true,
+        hidUdid: hidEnabled ? target.udid : undefined,
         hidReconnectAttempted: false,
         scrollScheduled: false,
         textScheduled: false,
@@ -2067,6 +2321,7 @@ async function runHub(serial: string, hub: IosMirrorHub): Promise<void> {
     } else {
       streamingState.deviceWidth = control.deviceWidth;
       streamingState.deviceHeight = control.deviceHeight;
+      streamingState.dimensionsAuthoritative = true;
     }
 
     const meta: MetaPacket = {

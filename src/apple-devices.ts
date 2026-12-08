@@ -5,6 +5,7 @@ import { join } from "node:path";
 import { promisify } from "node:util";
 import * as env from "./env";
 import type { DeviceInfo } from "./types";
+import * as usbmux from "./usbmux";
 
 const exec = promisify(execFile);
 
@@ -206,9 +207,29 @@ async function usbPhones(directory: string): Promise<DeviceInfo[]> {
   }
 }
 
+async function listUsbmuxPhones(): Promise<DeviceInfo[]> {
+  try {
+    const entries = await usbmux.listDevices(env.usbmuxSocket(), 500);
+    return entries.map((entry) => ({
+      serial: `ios:${entry.udid}`,
+      name: "",
+      model: "iPhone",
+      platform: "ios",
+      kind: "usb",
+      osVersion: "",
+      state: "device",
+    }));
+  } catch {
+    return [];
+  }
+}
+
 export async function list(kind?: "simulator" | "usb"): Promise<DeviceInfo[]> {
   const directory = await developerDirectory();
-  if (!directory) return [];
+  if (!directory) {
+    if (kind === "simulator") return [];
+    return listUsbmuxPhones();
+  }
   if (kind === "simulator") return simulators(directory);
   if (kind === "usb") return usbPhones(directory);
   const [simulatorDevices, usbDevices] = await Promise.all([

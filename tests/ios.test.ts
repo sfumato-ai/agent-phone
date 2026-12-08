@@ -45,6 +45,7 @@ const envKeys = [
   "AGENT_PHONE_IOS_DIRECT",
   "AGENT_PHONE_IOS_MJPEG",
   "AGENT_PHONE_IOS_HID",
+  "AGENT_PHONE_IOS_AUTOSTART",
   "XDG_CACHE_HOME",
   "AGENT_PHONE_IOS_TEAM_ID",
   "AGENT_PHONE_IOS_SIGNING_ID",
@@ -1852,5 +1853,215 @@ test("physical CLI key, selector tap, coordinate tap, and swipe use IndigoHID wh
   } finally {
     hidConnectSpy.mockRestore();
     await mockMux.stop();
+  }
+});
+
+test("physical CLI open, screenshot, tap X Y, swipe, and key run 100% zero-WDA via CoreDevice and fall back to WDA on failure", async () => {
+  const udid = "00008110-00123456789000Z0";
+  const missingUsbmuxSocket = join(cache, "missing-usbmuxd");
+  process.env.AGENT_PHONE_USBMUX_SOCKET = missingUsbmuxSocket;
+  process.env.AGENT_PHONE_APPIUM_URL = "http://127.0.0.1:1";
+  process.env.AGENT_PHONE_IOS_DIRECT = "1";
+  process.env.AGENT_PHONE_IOS_HID = "1";
+  process.env.AGENT_PHONE_IOS_AUTOSTART = "0";
+
+  const tinyPng = Buffer.from(
+    "iVBORw0KGgoAAAANSUhEUgAAAAIAAAACCAIAAAD91JpzAAAAFklEQVQI12P8z8DAwMDAxMDAwMDAAAANHQEDK+mmyAAAAABJRU5ErkJggg==",
+    "base64",
+  );
+  const launched: Array<{ udid: string; bundleId: string; fresh?: boolean }> = [];
+  const hidActions: Array<Record<string, unknown>> = [];
+  let failLaunch = false;
+  let failCapture = false;
+  let failDisplayInfo = false;
+  let displayInfoCalls = 0;
+
+  const launchSpy = spyOn(iosHid, "launchApp").mockImplementation(
+    async (targetUdid, bundleId, options) => {
+      if (failLaunch) throw new Error("coredevice_launch_unavailable");
+      launched.push({ udid: targetUdid, bundleId, fresh: options?.fresh });
+    },
+  );
+  const captureSpy = spyOn(iosHid, "captureScreenshot").mockImplementation(async () => {
+    if (failCapture) throw new Error("coredevice_capture_unavailable");
+    return new Uint8Array(tinyPng);
+  });
+  const displaySpy = spyOn(iosHid, "getDisplayInfo").mockImplementation(async () => {
+    displayInfoCalls += 1;
+    if (failDisplayInfo) throw new Error("coredevice_displayinfo_unavailable");
+    return {
+      nativeWidth: 828,
+      nativeHeight: 1792,
+      width: 414,
+      height: 896,
+      pointScale: 2,
+      screenOn: true,
+    };
+  });
+  const hidConnectSpy = spyOn(iosHid, "connect").mockImplementation(async () => {
+    const mockClient: IosHidClient = {
+      endpoint: { host: "::1", rsdPort: 58783, indigoPort: 58901 },
+      isOpen: true,
+      sendDigitizer() {},
+      sendButton() {},
+      async tap(normalizedX, normalizedY, holdMs) {
+        hidActions.push({ kind: "tap", x: normalizedX, y: normalizedY, holdMs });
+      },
+      async drag(startX, startY, endX, endY, options) {
+        hidActions.push({
+          kind: "drag",
+          startX,
+          startY,
+          endX,
+          endY,
+          steps: options?.steps,
+          durationMs: options?.durationMs,
+        });
+      },
+      async pressButton() {},
+      async pressHome() {
+        hidActions.push({ kind: "button", name: "home" });
+      },
+      async pressAppSwitcher() {
+        hidActions.push({ kind: "button", name: "appSwitcher" });
+      },
+      async pressVolumeUp() {
+        hidActions.push({ kind: "button", name: "volumeUp" });
+      },
+      async pressVolumeDown() {
+        hidActions.push({ kind: "button", name: "volumeDown" });
+      },
+      async pressLock() {
+        hidActions.push({ kind: "button", name: "lock" });
+      },
+      async flushAndClose(drainMs) {
+        hidActions.push({ kind: "flushAndClose", drainMs });
+      },
+      close() {},
+    };
+    return mockClient;
+  });
+
+  try {
+    const coordPhone = new IPhone(udid, true);
+    try {
+      await coordPhone.drive("tap", ["207", "448"], undefined, beforeInput);
+      await coordPhone.drive("swipe", ["100", "600", "100", "200"], undefined, beforeInput);
+      await coordPhone.drive("key", ["HOME"], undefined, beforeInput);
+      await coordPhone.drive("key", ["LOCK"], undefined, beforeInput);
+    } finally {
+      await coordPhone.close();
+    }
+    expect(displayInfoCalls).toBe(1);
+    expect(hidActions).toEqual([
+      { kind: "tap", x: 0.5, y: 0.5, holdMs: 30 },
+      { kind: "flushAndClose", drainMs: 60 },
+      {
+        kind: "drag",
+        startX: 100 / 414,
+        startY: 600 / 896,
+        endX: 100 / 414,
+        endY: 200 / 896,
+        steps: 12,
+        durationMs: 250,
+      },
+      { kind: "flushAndClose", drainMs: 60 },
+      { kind: "button", name: "home" },
+      { kind: "flushAndClose", drainMs: 60 },
+      { kind: "button", name: "lock" },
+      { kind: "flushAndClose", drainMs: 60 },
+    ]);
+
+    const openPhone = new IPhone(udid, true);
+    try {
+      expect(
+        await openPhone.drive("open", ["com.apple.Preferences"], undefined, beforeInput),
+      ).toBeNull();
+      expect(
+        await openPhone.drive("open", ["com.apple.mobilesafari"], undefined, beforeInput, {
+          fresh: true,
+        }),
+      ).toBeNull();
+    } finally {
+      await openPhone.close();
+    }
+    expect(launched).toEqual([
+      { udid, bundleId: "com.apple.Preferences", fresh: undefined },
+      { udid, bundleId: "com.apple.mobilesafari", fresh: true },
+    ]);
+
+    const shotPath = join(cache, "coredevice-shot.jpg");
+    const shotPhone = new IPhone(udid, true);
+    try {
+      const shot = (await shotPhone.drive("screenshot", [shotPath], undefined, beforeInput)) as {
+        path: string;
+        bytes: number;
+        points: { width: number; height: number };
+      };
+      expect(shot.path).toBe(shotPath);
+      expect(shot.points).toEqual({ width: 414, height: 896 });
+      const written = await readFile(shotPath);
+      expect(written.length).toBe(shot.bytes);
+      expect(written[0]).toBe(0xff);
+      expect(written[1]).toBe(0xd8);
+    } finally {
+      await shotPhone.close();
+    }
+
+    failLaunch = true;
+    failCapture = true;
+    failDisplayInfo = true;
+    const fallbackJpeg = makeJpegWithDimensions(828, 1792);
+    const sockPath = join(cache, "usbmuxd-zero-wda-fallback");
+    const mockMux = await startMockUsbmuxWda(sockPath, udid, ({ method, path }) => {
+      if (method === "GET" && path === "/status") {
+        return { sessionId: "wda-fb-1", value: { ready: true } };
+      }
+      if (method === "GET" && path === "/screenshot") {
+        return { value: fallbackJpeg.toString("base64") };
+      }
+      if (method === "GET" && path === "/session/wda-fb-1/window/size") {
+        return { value: { width: 414, height: 896 } };
+      }
+      return { value: null };
+    });
+    try {
+      process.env.AGENT_PHONE_USBMUX_SOCKET = sockPath;
+      process.env.AGENT_PHONE_IOS_MJPEG = "0";
+      const fallbackPhone = new IPhone(udid, true);
+      const fallbackShotPath = join(cache, "wda-fallback-shot.jpg");
+      try {
+        await fallbackPhone.drive("open", ["com.apple.Preferences"], undefined, beforeInput, {
+          fresh: true,
+        });
+        const shot = await fallbackPhone.drive(
+          "screenshot",
+          [fallbackShotPath],
+          undefined,
+          beforeInput,
+        );
+        expect(shot).toEqual({
+          path: fallbackShotPath,
+          bytes: fallbackJpeg.length,
+          points: { width: 414, height: 896 },
+        });
+      } finally {
+        await fallbackPhone.close();
+      }
+      expect(
+        mockMux.wdaCalls.some((call) => call.path === "/session/wda-fb-1/wda/apps/terminate"),
+      ).toBe(true);
+      expect(
+        mockMux.wdaCalls.some((call) => call.path === "/session/wda-fb-1/wda/apps/launch"),
+      ).toBe(true);
+      expect(mockMux.wdaCalls.some((call) => call.path === "/screenshot")).toBe(true);
+    } finally {
+      await mockMux.stop();
+    }
+  } finally {
+    launchSpy.mockRestore();
+    captureSpy.mockRestore();
+    displaySpy.mockRestore();
+    hidConnectSpy.mockRestore();
   }
 });

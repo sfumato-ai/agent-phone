@@ -591,6 +591,45 @@ async function writeScreenCache(udid: string, entry: ScreenCache): Promise<void>
   } catch {}
 }
 
+async function convertPngToJpeg(sourcePng: string, targetJpeg: string): Promise<void> {
+  if (process.platform === "darwin") {
+    const result = Bun.spawn(
+      [
+        "/usr/bin/sips",
+        "-s",
+        "format",
+        "jpeg",
+        "-s",
+        "formatOptions",
+        "90",
+        sourcePng,
+        "--out",
+        targetJpeg,
+      ],
+      { stdout: "ignore", stderr: "ignore" },
+    );
+    if ((await result.exited) !== 0) {
+      throw new Error("macOS could not convert the screenshot to JPEG.");
+    }
+    return;
+  }
+
+  const commands: readonly (readonly string[])[] = [
+    ["ffmpeg", "-y", "-i", sourcePng, "-q:v", "3", targetJpeg],
+    ["magick", sourcePng, "-quality", "90", targetJpeg],
+    ["convert", sourcePng, "-quality", "90", targetJpeg],
+  ];
+  for (const command of commands) {
+    try {
+      const result = Bun.spawn([...command], { stdout: "ignore", stderr: "ignore" });
+      if ((await result.exited) === 0 && (await Bun.file(targetJpeg).exists())) {
+        return;
+      }
+    } catch {}
+  }
+  throw new Error("Could not convert PNG screenshot to JPEG (install ffmpeg or ImageMagick).");
+}
+
 async function saveJpeg(file: string, input: string | Uint8Array) {
   let bytes: Uint8Array = typeof input === "string" ? Buffer.from(input, "base64") : input;
   const path = resolve(file);
@@ -598,16 +637,10 @@ async function saveJpeg(file: string, input: string | Uint8Array) {
   try {
     const image = join(folder, "shot.jpg");
     if (hasBytesAt(bytes, 0, PNG_SIGNATURE)) {
-      // [NOTE] CoreSimulator can fall back to PNG even with WDA screenshotQuality set to JPEG.
+      // [NOTE] CoreDevice ScreenCaptureService returns PNG and CoreSimulator can also fall back to PNG.
       const png = join(folder, "source.png");
       await writeFile(png, bytes);
-      const result = Bun.spawn(
-        ["/usr/bin/sips", "-s", "format", "jpeg", "-s", "formatOptions", "90", png, "--out", image],
-        { stdout: "ignore", stderr: "ignore" },
-      );
-      if ((await result.exited) !== 0) {
-        throw new Error("macOS could not convert the screenshot to JPEG.");
-      }
+      await convertPngToJpeg(png, image);
       bytes = await readFile(image);
     } else {
       await writeFile(image, bytes);
@@ -711,8 +744,25 @@ export class IPhone implements Phone {
   private async resolveHidScreenPoints(): Promise<{ width: number; height: number } | undefined> {
     if (this.screenPoints) return this.screenPoints;
     const cached = await readCachedScreenPoints(this.udid);
-    if (cached) this.screenPoints = cached;
-    return cached;
+    if (cached) {
+      this.screenPoints = cached;
+      return cached;
+    }
+    try {
+      const display = await iosHid.getDisplayInfo(this.udid);
+      const points = { width: display.width, height: display.height };
+      this.screenPoints = points;
+      await writeScreenCache(this.udid, {
+        sessionId: "coredevice",
+        width: points.width,
+        height: points.height,
+        pixelWidth: display.nativeWidth,
+        pixelHeight: display.nativeHeight,
+      });
+      return points;
+    } catch {
+      return undefined;
+    }
   }
 
   private async startDirect(): Promise<DirectSession> {
@@ -1015,6 +1065,22 @@ export class IPhone implements Phone {
     }
   }
 
+  private async launchWdaApp(session: IosSession, bundleId: string, fresh: boolean): Promise<void> {
+    if (session.kind === "direct") {
+      if (fresh) {
+        await session.client
+          .request("POST", `${session.prefix}/wda/apps/terminate`, { bundleId })
+          .catch(() => {});
+      }
+      await session.client.request("POST", `${session.prefix}/wda/apps/launch`, { bundleId });
+      return;
+    }
+    if (fresh) {
+      await this.mobileOn(session, "terminateApp", { bundleId }).catch(() => {});
+    }
+    await this.mobileOn(session, "launchApp", { bundleId });
+  }
+
   private async sendPointerActions(
     startX: number,
     startY: number,
@@ -1069,6 +1135,37 @@ export class IPhone implements Phone {
     if (command === "screenshot") {
       const file = words[0];
       if (!file) throw new Error("invalid_remote_path");
+      if (this.hidEnabled()) {
+        try {
+          const [pngBytes, cachedPoints] = await Promise.all([
+            iosHid.captureScreenshot(this.udid),
+            this.screenPoints
+              ? Promise.resolve(this.screenPoints)
+              : readCachedScreenPoints(this.udid),
+          ]);
+          const dimensions = readImageDimensions(pngBytes);
+          let points = cachedPoints;
+          if (
+            !points ||
+            (dimensions && dimensions.width > dimensions.height !== points.width > points.height)
+          ) {
+            const display = await iosHid.getDisplayInfo(this.udid);
+            points = { width: display.width, height: display.height };
+          }
+          const image = await saveJpeg(file, pngBytes);
+          this.screenPoints = points;
+          if (dimensions) {
+            await writeScreenCache(this.udid, {
+              sessionId: "coredevice",
+              width: points.width,
+              height: points.height,
+              pixelWidth: dimensions.width,
+              pixelHeight: dimensions.height,
+            });
+          }
+          return { ...image, points };
+        } catch {}
+      }
       const session = await this.ensureSession();
       if (session.kind === "direct") {
         let rawBytes: Uint8Array | undefined = await this.grabDirectScreenshotMjpeg();
@@ -1152,21 +1249,19 @@ export class IPhone implements Phone {
     if (command === "open") {
       const bundleId = words[0] ?? "";
       if (!bundleIdPattern.test(bundleId)) throw new Error("invalid_bundle_id");
-      const session = await this.ensureSession();
-      await beforeInput();
-      if (session.kind === "direct") {
-        if (flags.fresh) {
-          await session.client
-            .request("POST", `${session.prefix}/wda/apps/terminate`, { bundleId })
-            .catch(() => {});
-        }
-        await session.client.request("POST", `${session.prefix}/wda/apps/launch`, { bundleId });
+      if (this.hidEnabled()) {
+        await beforeInput();
+        try {
+          await iosHid.launchApp(this.udid, bundleId, { fresh: flags.fresh });
+          return null;
+        } catch {}
+        const session = await this.ensureSession();
+        await this.launchWdaApp(session, bundleId, Boolean(flags.fresh));
         return null;
       }
-      if (flags.fresh) {
-        await this.mobileOn(session, "terminateApp", { bundleId }).catch(() => {});
-      }
-      await this.mobileOn(session, "launchApp", { bundleId });
+      const session = await this.ensureSession();
+      await beforeInput();
+      await this.launchWdaApp(session, bundleId, Boolean(flags.fresh));
       return null;
     }
     if (command === "key") {

@@ -67,8 +67,11 @@ export async function listAllDevices(probe = true, targetSerial?: string): Promi
     ),
     (async () => {
       const directory = await appleDevices.developerDirectory();
-      if (!directory) return { available: false as const, devices: [] as DeviceInfo[] };
-      return { available: true as const, devices: await appleDevices.list() };
+      if (directory) {
+        return { available: true as const, devices: await appleDevices.list() };
+      }
+      const usbDevices = await appleDevices.list("usb");
+      return { available: usbDevices.length > 0, devices: usbDevices };
     })().then(
       (value) => ({ ok: true as const, value }),
       (error: unknown) => ({ ok: false as const, error }),

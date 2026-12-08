@@ -595,3 +595,281 @@ test("connect discovers IndigoHID via tunneld + split-frame RSD handshake, cache
     await indigoServer.stop();
   }
 });
+
+test("CoreDevice service RPCs discover all ports once, handle launchApp, getDisplayInfo, multi-frame captureScreenshot/openScreenCapture, setPasteboardText, and stale cache recovery", async () => {
+  const udid = "00008020-00063DD81AB900CD";
+  const indigoServer = await startMockRemoteXpcServer();
+
+  const sendXpcReply = (
+    socket: Socket,
+    messageId: bigint,
+    payload: XpcDictionary,
+    maxFrameBytes = 16_384,
+  ) => {
+    const wrapper = iosHid.encodeXpcWrapper(payload, { messageId });
+    for (let offset = 0; offset < wrapper.byteLength; offset += maxFrameBytes) {
+      const slice = wrapper.subarray(offset, Math.min(offset + maxFrameBytes, wrapper.byteLength));
+      socket.write(buildHttp2Frame(FRAME_DATA, 0, 3, slice));
+    }
+  };
+
+  let failAppLaunch = false;
+  const appServer = await startMockRemoteXpcServer({
+    onMessage: (message, socket) => {
+      if (failAppLaunch) {
+        sendXpcReply(socket, message.messageId, {
+          "CoreDevice.error": {
+            domain: "com.apple.dt.CoreDeviceError",
+            code: iosHid.int64(3002n),
+            userInfo: { NSLocalizedDescription: "Application bundle not installed." },
+          },
+        });
+        return;
+      }
+      sendXpcReply(socket, message.messageId, {
+        "CoreDevice.output": { processIdentifier: iosHid.int64(4242n) },
+      });
+    },
+  });
+
+  let displayResponse: XpcDictionary = {
+    displays: [
+      {
+        external: true,
+        primary: false,
+        nativeSize: [1920, 1080],
+        pointScale: 1,
+        currentOrientation: "rot0",
+        backlightState: "activeOn",
+      },
+      {
+        external: false,
+        primary: true,
+        nativeSize: [828, 1792],
+        pointScale: 2,
+        currentOrientation: "rot0",
+        backlightState: "activeOn",
+      },
+    ],
+  };
+  const deviceInfoServer = await startMockRemoteXpcServer({
+    onMessage: (message, socket) => {
+      sendXpcReply(socket, message.messageId, {
+        "CoreDevice.output": displayResponse,
+      });
+    },
+  });
+
+  const largePng = new Uint8Array(300_000);
+  largePng.set([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a], 0);
+  for (let i = 8; i < largePng.byteLength; i++) {
+    largePng[i] = i & 0xff;
+  }
+  let captureCount = 0;
+  const screenCaptureServer = await startMockRemoteXpcServer({
+    onMessage: (message, socket) => {
+      captureCount += 1;
+      const frame = new Uint8Array(largePng);
+      frame[frame.byteLength - 1] = captureCount & 0xff;
+      sendXpcReply(socket, message.messageId, {
+        "CoreDevice.output": { image: frame },
+      });
+    },
+  });
+
+  const pasteboardServer = await startMockRemoteXpcServer({
+    onMessage: (message, socket) => {
+      sendXpcReply(socket, message.messageId, {});
+    },
+  });
+
+  let rsdHandshakes = 0;
+  const rsdServer = await startMockRemoteXpcServer({
+    sendSettingsOnAccept: true,
+    onMessage: (message, socket) => {
+      if (message.payload.MessageType !== "Handshake") return;
+      rsdHandshakes += 1;
+      sendXpcReply(socket, 0n, {
+        MessageType: "Handshake",
+        Properties: { UniqueDeviceID: udid },
+        Services: {
+          "com.apple.coredevice.hid.indigo": { Port: String(indigoServer.port) },
+          "com.apple.coredevice.appservice": { Port: String(appServer.port) },
+          "com.apple.coredevice.screencaptureservice": { Port: String(screenCaptureServer.port) },
+          "com.apple.coredevice.deviceinfo": { Port: String(deviceInfoServer.port) },
+          "com.apple.coredevice.pasteboardservice": { Port: String(pasteboardServer.port) },
+        },
+      });
+    },
+  });
+
+  tunneldServer = Bun.serve({
+    hostname: "127.0.0.1",
+    port: 0,
+    fetch() {
+      return Response.json({
+        [udid]: [{ "tunnel-address": "::1", "tunnel-port": rsdServer.port }],
+      });
+    },
+  });
+  process.env.AGENT_PHONE_IOS_TUNNELD_URL = tunneldServer.url.href;
+
+  try {
+    const expectedEndpoint = {
+      host: "::1",
+      rsdPort: rsdServer.port,
+      indigoPort: indigoServer.port,
+      appServicePort: appServer.port,
+      screenCapturePort: screenCaptureServer.port,
+      deviceInfoPort: deviceInfoServer.port,
+      pasteboardPort: pasteboardServer.port,
+    };
+    const cacheFilePath = join(env.iosCacheRoot(), `hid-${udid}.json`);
+
+    await iosHid.launchApp(udid, "com.apple.Preferences", { fresh: true });
+    expect(rsdHandshakes).toBe(1);
+    expect(JSON.parse(await readFile(cacheFilePath, "utf8"))).toEqual(expectedEndpoint);
+    expect(appServer.receivedMessages).toHaveLength(1);
+    const launchMessage = appServer.receivedMessages[0];
+    expect((launchMessage?.flags ?? 0) & 0x00010000).toBe(0x00010000);
+    expect(launchMessage?.payload["CoreDevice.CoreDeviceDDIProtocolVersion"]).toEqual(
+      iosHid.int64(2n),
+    );
+    expect(launchMessage?.payload["CoreDevice.coreDeviceVersion"]).toEqual({
+      components: [iosHid.uint64(629n), iosHid.uint64(3n)],
+      originalComponentsCount: iosHid.int64(2n),
+      stringValue: "629.3",
+    });
+    expect(launchMessage?.payload["CoreDevice.featureIdentifier"]).toBe(
+      "com.apple.coredevice.feature.launchapplication",
+    );
+    const launchInput = launchMessage?.payload["CoreDevice.input"] as XpcDictionary;
+    expect(launchInput.applicationSpecifier).toEqual({
+      bundleIdentifier: { _0: "com.apple.Preferences" },
+    });
+    const launchOptions = launchInput.options as XpcDictionary;
+    expect(launchOptions.terminateExisting).toBe(true);
+    expect(launchOptions.user).toEqual({ shortName: "mobile" });
+    expect(new TextDecoder().decode(launchOptions.platformSpecificOptions as Uint8Array)).toContain(
+      "<dict/>",
+    );
+
+    failAppLaunch = true;
+    await expect(iosHid.launchApp(udid, "com.missing.app")).rejects.toThrow(
+      "Application bundle not installed.",
+    );
+    expect(rsdHandshakes).toBe(1);
+    failAppLaunch = false;
+
+    expect(await iosHid.getDisplayInfo(udid)).toEqual({
+      nativeWidth: 828,
+      nativeHeight: 1792,
+      width: 414,
+      height: 896,
+      pointScale: 2,
+      screenOn: true,
+    });
+
+    displayResponse = {
+      displays: [
+        {
+          external: false,
+          primary: true,
+          nativeSize: [828, 1792],
+          pointScale: 2,
+          currentOrientation: "rot90",
+          backlightState: "off",
+        },
+      ],
+    };
+    expect(await iosHid.getDisplayInfo(udid)).toEqual({
+      nativeWidth: 1792,
+      nativeHeight: 828,
+      width: 896,
+      height: 414,
+      pointScale: 2,
+      screenOn: false,
+    });
+
+    displayResponse = {
+      displays: [
+        {
+          external: false,
+          currentMode: { size: [1179, 2556], preferredUIScale: 3 },
+          currentOrientation: "rot0",
+        },
+      ],
+    };
+    expect(await iosHid.getDisplayInfo(udid)).toEqual({
+      nativeWidth: 1179,
+      nativeHeight: 2556,
+      width: 393,
+      height: 852,
+      pointScale: 3,
+      screenOn: null,
+    });
+
+    const oneShotPng = await iosHid.captureScreenshot(udid);
+    expect(oneShotPng.byteLength).toBe(largePng.byteLength);
+    expect(oneShotPng[oneShotPng.byteLength - 1]).toBe(1);
+    expect(screenCaptureServer.receivedMessages[0]?.payload["CoreDevice.actionIdentifier"]).toBe(
+      "com.apple.coredevice.action.capturescreenshot",
+    );
+
+    screenCaptureServer.windowUpdates.length = 0;
+    const captureClient = await iosHid.openScreenCapture(udid);
+    try {
+      expect(captureClient.isOpen).toBe(true);
+      const frameTwo = await captureClient.capture();
+      const frameThree = await captureClient.capture();
+      expect(frameTwo[frameTwo.byteLength - 1]).toBe(2);
+      expect(frameThree[frameThree.byteLength - 1]).toBe(3);
+      await waitFor(
+        () =>
+          screenCaptureServer.windowUpdates
+            .filter((update) => update.streamId === 3)
+            .reduce((sum, update) => sum + update.increment, 0) >=
+          largePng.byteLength * 2,
+      );
+      const stream0Updates = screenCaptureServer.windowUpdates
+        .filter((update) => update.streamId === 0)
+        .reduce((sum, update) => sum + update.increment, 0);
+      const stream3Updates = screenCaptureServer.windowUpdates
+        .filter((update) => update.streamId === 3)
+        .reduce((sum, update) => sum + update.increment, 0);
+      expect(stream0Updates).toBeGreaterThanOrEqual(largePng.byteLength * 2);
+      expect(stream3Updates).toBeGreaterThanOrEqual(largePng.byteLength * 2);
+    } finally {
+      captureClient.close();
+      expect(captureClient.isOpen).toBe(false);
+    }
+
+    await iosHid.setPasteboardText(udid, "Café clipboard");
+    expect(pasteboardServer.receivedMessages).toHaveLength(1);
+    const pasteMessage = pasteboardServer.receivedMessages[0]?.payload;
+    expect(pasteMessage?.command).toBe("SET");
+    expect(pasteMessage?.pasteboardName).toBe("general");
+    const items = pasteMessage?.items as XpcDictionary[];
+    expect(items[0]?.types).toEqual(["public.utf8-plain-text", "public.plain-text", "public.text"]);
+    const itemData = items[0]?.data as XpcDictionary;
+    const utf8Entry = itemData["public.utf8-plain-text"] as XpcDictionary;
+    expect(new TextDecoder().decode(utf8Entry.data as Uint8Array)).toBe("Café clipboard");
+    expect(rsdHandshakes).toBe(1);
+
+    await writeFile(
+      cacheFilePath,
+      JSON.stringify({ ...expectedEndpoint, appServicePort: 1 }),
+      "utf8",
+    );
+    await iosHid.launchApp(udid, "com.apple.mobilesafari");
+    expect(rsdHandshakes).toBe(2);
+    expect(JSON.parse(await readFile(cacheFilePath, "utf8"))).toEqual(expectedEndpoint);
+  } finally {
+    await rsdServer.stop();
+    await indigoServer.stop();
+    await appServer.stop();
+    await deviceInfoServer.stop();
+    await screenCaptureServer.stop();
+    await pasteboardServer.stop();
+  }
+});

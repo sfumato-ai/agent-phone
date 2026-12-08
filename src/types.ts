@@ -268,6 +268,25 @@ export type IosHidEndpoint = {
   host: string;
   rsdPort: number;
   indigoPort: number;
+  appServicePort?: number;
+  screenCapturePort?: number;
+  deviceInfoPort?: number;
+  pasteboardPort?: number;
+};
+
+export type IosDisplayInfo = {
+  nativeWidth: number;
+  nativeHeight: number;
+  width: number;
+  height: number;
+  pointScale: number;
+  screenOn: boolean | null;
+};
+
+export type IosScreenCaptureClient = {
+  readonly isOpen: boolean;
+  capture(signal?: AbortSignal): Promise<Uint8Array>;
+  close(): void;
 };
 
 export type IosHidDigitizerEventType = "start" | "move" | "end";

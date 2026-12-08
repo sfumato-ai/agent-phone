@@ -7,12 +7,14 @@ import { dirname, join, resolve } from "node:path";
 import { promisify } from "node:util";
 import * as env from "./env";
 import type {
+  IosDisplayInfo,
   IosHidButtonState,
   IosHidClient,
   IosHidDigitizerEventType,
   IosHidDragOptions,
   IosHidEdge,
   IosHidEndpoint,
+  IosScreenCaptureClient,
   RemotectlDevice,
   RemotectlDumpstate,
   XpcDictionary,
@@ -79,6 +81,22 @@ const ROOT_CHANNEL = 1;
 const REPLY_CHANNEL = 3;
 
 const INDIGO_SERVICE_NAME = "com.apple.coredevice.hid.indigo";
+const APP_SERVICE_NAME = "com.apple.coredevice.appservice";
+const SCREEN_CAPTURE_SERVICE_NAME = "com.apple.coredevice.screencaptureservice";
+const DEVICE_INFO_SERVICE_NAME = "com.apple.coredevice.deviceinfo";
+const PASTEBOARD_SERVICE_NAME = "com.apple.coredevice.pasteboardservice";
+
+const LAUNCH_APP_FEATURE = "com.apple.coredevice.feature.launchapplication";
+const GET_DISPLAY_INFO_FEATURE = "com.apple.coredevice.feature.getdisplayinfo";
+const CAPTURE_SCREENSHOT_FEATURE = "com.apple.coredevice.feature.capturescreenshot";
+const CAPTURE_SCREENSHOT_ACTION = "com.apple.coredevice.action.capturescreenshot";
+
+const COREDEVICE_PROTOCOL_VERSION = 2n;
+const COREDEVICE_VERSION_MAJOR = 629n;
+const COREDEVICE_VERSION_MINOR = 3n;
+const COREDEVICE_VERSION_STRING = "629.3";
+const COREDEVICE_RPC_TIMEOUT_MS = 10_000;
+
 const DEFAULT_RSD_PORT = 58_783;
 const TUNNEL_CONTROL_PORT = 49_152;
 const LOCKDOWN_PORT = 62_078;
@@ -125,6 +143,9 @@ const BUTTON_STATE_CODES: Record<IosHidButtonState, bigint> = {
 
 const textEncoder = new TextEncoder();
 const textDecoder = new TextDecoder("utf-8", { fatal: false });
+const EMPTY_XML_PLIST_BYTES = textEncoder.encode(
+  '<?xml version="1.0" encoding="UTF-8"?>\n<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">\n<plist version="1.0">\n<dict/>\n</plist>\n',
+);
 
 export function uint64(value: bigint): XpcTaggedValue {
   return { kind: "uint64", value };
@@ -707,12 +728,17 @@ function connectTcpSocket(
   });
 }
 
+type IncomingStreamQueue = {
+  chunks: Uint8Array[];
+  length: number;
+};
+
 class RemoteXpcChannel {
   private readonly socket: Socket;
   private takeEarlyData?: () => Uint8Array[];
   private closed = false;
   private incomingBytes: Uint8Array = new Uint8Array(0);
-  private readonly streamBuffers = new Map<number, Uint8Array>();
+  private readonly streamQueues = new Map<number, IncomingStreamQueue>();
   private nextRootMessageId = 0n;
   private peerInitialWindowSize = DEFAULT_PEER_WINDOW_SIZE;
   private outboundConnectionWindow = DEFAULT_PEER_WINDOW_SIZE;
@@ -895,6 +921,7 @@ class RemoteXpcChannel {
     this.socket.off("close", this.handleSocketClose);
     this.socket.off("end", this.handleSocketClose);
     this.outboundQueue.length = 0;
+    this.streamQueues.clear();
     const error = new Error("RemoteXPC connection closed.");
     if (this.handshakeRejecter) {
       const reject = this.handshakeRejecter;
@@ -1052,10 +1079,12 @@ class RemoteXpcChannel {
       case HTTP2_FRAME_DATA: {
         if (payload.byteLength > 0 && this.isOpen) {
           this.socket.write(
-            concatChunks([
-              encodeWindowUpdateFrame(0, payload.byteLength),
-              encodeWindowUpdateFrame(streamId, payload.byteLength),
-            ]),
+            streamId > 0
+              ? concatChunks([
+                  encodeWindowUpdateFrame(0, payload.byteLength),
+                  encodeWindowUpdateFrame(streamId, payload.byteLength),
+                ])
+              : encodeWindowUpdateFrame(0, payload.byteLength),
           );
         }
         let dataBytes = payload;
@@ -1090,26 +1119,52 @@ class RemoteXpcChannel {
   }
 
   private processIncomingStreamData(streamId: number, chunk: Uint8Array): void {
-    const existing = this.streamBuffers.get(streamId);
-    let buffer = existing && existing.byteLength > 0 ? concatChunks([existing, chunk]) : chunk;
+    let queue = this.streamQueues.get(streamId);
+    if (!queue) {
+      queue = { chunks: [], length: 0 };
+      this.streamQueues.set(streamId, queue);
+    }
+    // [NOTE] Copy each DATA frame slice so queued multi-frame replies (e.g. PNG screenshots) avoid O(N^2) copies and do not pin TCP buffers.
+    queue.chunks.push(new Uint8Array(chunk));
+    queue.length += chunk.byteLength;
 
-    while (buffer.byteLength >= XPC_WRAPPER_HEADER_SIZE) {
-      const view = new DataView(buffer.buffer, buffer.byteOffset, buffer.byteLength);
+    while (queue.length >= XPC_WRAPPER_HEADER_SIZE) {
+      const firstChunk = queue.chunks[0];
+      let headerBytes: Uint8Array;
+      if (firstChunk && firstChunk.byteLength >= XPC_WRAPPER_HEADER_SIZE) {
+        headerBytes = firstChunk;
+      } else {
+        const merged = concatChunks(queue.chunks);
+        queue.chunks = [merged];
+        headerBytes = merged;
+      }
+
+      const view = new DataView(headerBytes.buffer, headerBytes.byteOffset, headerBytes.byteLength);
       const magic = view.getUint32(0, true);
       if (magic !== XPC_WRAPPER_MAGIC) {
-        this.streamBuffers.delete(streamId);
+        this.streamQueues.delete(streamId);
         return;
       }
       const payloadSize = Number(view.getBigUint64(8, true));
       const totalSize = XPC_WRAPPER_HEADER_SIZE + payloadSize;
-      if (buffer.byteLength < totalSize) break;
+      if (queue.length < totalSize) break;
 
-      const wrapperBytes = buffer.subarray(0, totalSize);
-      buffer = totalSize === buffer.byteLength ? new Uint8Array(0) : buffer.subarray(totalSize);
+      const fullBuffer =
+        queue.chunks.length === 1 && queue.chunks[0] ? queue.chunks[0] : concatChunks(queue.chunks);
+      const wrapperBytes = fullBuffer.subarray(0, totalSize);
+      if (totalSize === fullBuffer.byteLength) {
+        queue.chunks = [];
+        queue.length = 0;
+      } else {
+        const remaining = fullBuffer.subarray(totalSize);
+        queue.chunks = [remaining];
+        queue.length = remaining.byteLength;
+      }
 
       const wrapper = decodeXpcWrapper(wrapperBytes);
       const dictionary = asXpcDictionary(wrapper?.payload);
-      if (dictionary && Object.keys(dictionary).length > 0) {
+      // [NOTE] Ignore empty message-0 server handshake dictionaries while still delivering empty RPC replies (messageId > 0).
+      if (dictionary && (Object.keys(dictionary).length > 0 || (wrapper?.messageId ?? 0n) > 0n)) {
         const waiter = this.responseWaiters.shift();
         if (waiter) {
           waiter.resolve(dictionary);
@@ -1119,10 +1174,8 @@ class RemoteXpcChannel {
       }
     }
 
-    if (buffer.byteLength > 0) {
-      this.streamBuffers.set(streamId, buffer);
-    } else {
-      this.streamBuffers.delete(streamId);
+    if (queue.length === 0) {
+      this.streamQueues.delete(streamId);
     }
   }
 }
@@ -1404,6 +1457,10 @@ function udidMatches(first: string, second: string): boolean {
   return first === second || normalizeUdid(first) === normalizeUdid(second);
 }
 
+function isValidPort(value: unknown): value is number {
+  return typeof value === "number" && Number.isInteger(value) && value >= 1 && value <= 65_535;
+}
+
 function extractXpcPort(value: XpcValue | undefined): number | undefined {
   let numeric: number | undefined;
   if (typeof value === "string") {
@@ -1413,10 +1470,7 @@ function extractXpcPort(value: XpcValue | undefined): number | undefined {
   } else if (isTaggedValue(value) && (value.kind === "uint64" || value.kind === "int64")) {
     numeric = Number(value.value);
   }
-  if (numeric !== undefined && Number.isInteger(numeric) && numeric >= 1 && numeric <= 65_535) {
-    return numeric;
-  }
-  return undefined;
+  return isValidPort(numeric) ? numeric : undefined;
 }
 
 function cachePathForUdid(udid: string): string | undefined {
@@ -1434,19 +1488,19 @@ async function readCachedEndpoint(udid: string): Promise<IosHidEndpoint | undefi
     if (
       typeof parsed.host === "string" &&
       parsed.host.length > 0 &&
-      typeof parsed.rsdPort === "number" &&
-      Number.isInteger(parsed.rsdPort) &&
-      parsed.rsdPort >= 1 &&
-      parsed.rsdPort <= 65_535 &&
-      typeof parsed.indigoPort === "number" &&
-      Number.isInteger(parsed.indigoPort) &&
-      parsed.indigoPort >= 1 &&
-      parsed.indigoPort <= 65_535
+      isValidPort(parsed.rsdPort) &&
+      isValidPort(parsed.indigoPort)
     ) {
       return {
         host: parsed.host,
         rsdPort: parsed.rsdPort,
         indigoPort: parsed.indigoPort,
+        ...(isValidPort(parsed.appServicePort) ? { appServicePort: parsed.appServicePort } : {}),
+        ...(isValidPort(parsed.screenCapturePort)
+          ? { screenCapturePort: parsed.screenCapturePort }
+          : {}),
+        ...(isValidPort(parsed.deviceInfoPort) ? { deviceInfoPort: parsed.deviceInfoPort } : {}),
+        ...(isValidPort(parsed.pasteboardPort) ? { pasteboardPort: parsed.pasteboardPort } : {}),
       };
     }
   } catch {}
@@ -1632,7 +1686,10 @@ function collectFallbackUtunPeers(excludedInterfaces: ReadonlySet<string>): stri
   const seen = new Set<string>();
   const allInterfaces = networkInterfaces();
   for (const [interfaceName, entries] of Object.entries(allInterfaces)) {
-    if (!interfaceName.startsWith("utun") || excludedInterfaces.has(interfaceName) || !entries) {
+    const isTunnelInterface =
+      interfaceName.startsWith("utun") ||
+      (process.platform === "linux" && interfaceName.startsWith("tun"));
+    if (!isTunnelInterface || excludedInterfaces.has(interfaceName) || !entries) {
       continue;
     }
     for (const entry of entries) {
@@ -1688,10 +1745,26 @@ async function probeRsd(
       return { matchedDevice: false };
     }
     const services = asXpcDictionary(peerInfo.Services);
-    const indigoService = asXpcDictionary(services?.[INDIGO_SERVICE_NAME]);
-    const indigoPort = extractXpcPort(indigoService?.Port);
+    const servicePort = (serviceName: string): number | undefined =>
+      extractXpcPort(asXpcDictionary(services?.[serviceName])?.Port);
+    const indigoPort = servicePort(INDIGO_SERVICE_NAME);
     if (indigoPort === undefined) return { matchedDevice: true };
-    return { matchedDevice: true, endpoint: { host, rsdPort, indigoPort } };
+    const appServicePort = servicePort(APP_SERVICE_NAME);
+    const screenCapturePort = servicePort(SCREEN_CAPTURE_SERVICE_NAME);
+    const deviceInfoPort = servicePort(DEVICE_INFO_SERVICE_NAME);
+    const pasteboardPort = servicePort(PASTEBOARD_SERVICE_NAME);
+    return {
+      matchedDevice: true,
+      endpoint: {
+        host,
+        rsdPort,
+        indigoPort,
+        ...(appServicePort !== undefined ? { appServicePort } : {}),
+        ...(screenCapturePort !== undefined ? { screenCapturePort } : {}),
+        ...(deviceInfoPort !== undefined ? { deviceInfoPort } : {}),
+        ...(pasteboardPort !== undefined ? { pasteboardPort } : {}),
+      },
+    };
   } catch {
     return { matchedDevice: false };
   } finally {
@@ -1876,15 +1949,14 @@ export async function connectEndpoint(
   signal?: AbortSignal,
   handshakeTimeoutMs = timeoutMs,
 ): Promise<IosHidClient> {
-  const socket = await connectTcpSocket(endpoint.host, endpoint.indigoPort, timeoutMs, signal);
-  const channel = new RemoteXpcChannel(socket);
-  try {
-    await channel.handshake(handshakeTimeoutMs, signal);
-    return new IndigoHidClient(endpoint, channel);
-  } catch (error) {
-    channel.close();
-    throw error;
-  }
+  const channel = await openRawServiceChannel(
+    endpoint.host,
+    endpoint.indigoPort,
+    timeoutMs,
+    handshakeTimeoutMs,
+    signal,
+  );
+  return new IndigoHidClient(endpoint, channel);
 }
 
 export async function connect(udid: string, signal?: AbortSignal): Promise<IosHidClient> {
@@ -1914,4 +1986,410 @@ export async function connect(udid: string, signal?: AbortSignal): Promise<IosHi
     throw new Error("hid_aborted");
   }
   return client;
+}
+
+class CoreDeviceServiceError extends Error {}
+
+function extractXpcNumber(value: XpcValue | undefined): number | undefined {
+  if (typeof value === "number" && Number.isFinite(value)) return value;
+  if (isTaggedValue(value) && (value.kind === "int64" || value.kind === "uint64")) {
+    const numeric = Number(value.value);
+    return Number.isFinite(numeric) ? numeric : undefined;
+  }
+  return undefined;
+}
+
+function formatCoreDeviceError(
+  errorValue: XpcValue | undefined,
+  featureIdentifier: string,
+): string {
+  if (typeof errorValue === "string" && errorValue.trim().length > 0) {
+    return errorValue.trim();
+  }
+  const errorDict = asXpcDictionary(errorValue);
+  if (errorDict) {
+    const userInfo = asXpcDictionary(errorDict.userInfo);
+    const candidates = [
+      userInfo?.NSLocalizedDescription,
+      userInfo?.NSDebugDescription,
+      userInfo?.NSLocalizedFailureReason,
+      userInfo?.["com.apple.dt.CoreDevice.Error.Description"],
+      errorDict.localizedDescription,
+      errorDict.message,
+      errorDict.description,
+    ];
+    for (const candidate of candidates) {
+      if (typeof candidate === "string" && candidate.trim().length > 0) {
+        return candidate.trim();
+      }
+    }
+    const domain = typeof errorDict.domain === "string" ? errorDict.domain : undefined;
+    const code = extractXpcNumber(errorDict.code);
+    if (domain && code !== undefined) {
+      return `${domain} (${code})`;
+    }
+    if (domain) return domain;
+  }
+  return `CoreDevice ${featureIdentifier} failed.`;
+}
+
+async function openRawServiceChannel(
+  host: string,
+  port: number,
+  connectTimeoutMs: number,
+  handshakeTimeoutMs: number,
+  signal?: AbortSignal,
+): Promise<RemoteXpcChannel> {
+  const socket = await connectTcpSocket(host, port, connectTimeoutMs, signal);
+  const channel = new RemoteXpcChannel(socket);
+  try {
+    await channel.handshake(handshakeTimeoutMs, signal);
+    return channel;
+  } catch (error) {
+    channel.close();
+    throw error;
+  }
+}
+
+async function connectServiceChannel(
+  udid: string,
+  selectPort: (endpoint: IosHidEndpoint) => number | undefined,
+  serviceName: string,
+  signal?: AbortSignal,
+  forceRefresh = false,
+): Promise<{ channel: RemoteXpcChannel; fromCache: boolean }> {
+  if (signal?.aborted) throw new Error("hid_aborted");
+
+  if (!forceRefresh) {
+    const cached = await readCachedEndpoint(udid);
+    const cachedPort = cached ? selectPort(cached) : undefined;
+    if (cached && cachedPort !== undefined) {
+      try {
+        const channel = await openRawServiceChannel(
+          cached.host,
+          cachedPort,
+          CACHED_CONNECT_TIMEOUT_MS,
+          CACHED_HANDSHAKE_TIMEOUT_MS,
+          signal,
+        );
+        return { channel, fromCache: true };
+      } catch {
+        if (signal?.aborted) throw new Error("hid_aborted");
+        await deleteCachedEndpoint(udid);
+      }
+    }
+  }
+
+  const endpoint = await discoverEndpoint(udid, signal);
+  await writeCachedEndpoint(udid, endpoint);
+  const port = selectPort(endpoint);
+  if (port === undefined) {
+    throw new Error(`CoreDevice service ${serviceName} not available for ${udid}.`);
+  }
+  const channel = await openRawServiceChannel(
+    endpoint.host,
+    port,
+    HANDSHAKE_TIMEOUT_MS,
+    HANDSHAKE_TIMEOUT_MS,
+    signal,
+  );
+  if (signal?.aborted) {
+    channel.close();
+    throw new Error("hid_aborted");
+  }
+  return { channel, fromCache: false };
+}
+
+async function withServiceChannel<T>(
+  udid: string,
+  selectPort: (endpoint: IosHidEndpoint) => number | undefined,
+  serviceName: string,
+  signal: AbortSignal | undefined,
+  operation: (channel: RemoteXpcChannel) => Promise<T>,
+): Promise<T> {
+  const first = await connectServiceChannel(udid, selectPort, serviceName, signal, false);
+  try {
+    return await operation(first.channel);
+  } catch (error) {
+    if (!first.fromCache || error instanceof CoreDeviceServiceError || signal?.aborted) {
+      throw error;
+    }
+    await deleteCachedEndpoint(udid);
+  } finally {
+    first.channel.close();
+  }
+
+  const retry = await connectServiceChannel(udid, selectPort, serviceName, signal, true);
+  try {
+    return await operation(retry.channel);
+  } finally {
+    retry.channel.close();
+  }
+}
+
+async function invokeCoreDevice(
+  channel: RemoteXpcChannel,
+  featureIdentifier: string,
+  input: XpcDictionary,
+  actionIdentifier?: string,
+  timeoutMs = COREDEVICE_RPC_TIMEOUT_MS,
+  signal?: AbortSignal,
+): Promise<XpcDictionary> {
+  channel.sendRequest(
+    {
+      "CoreDevice.CoreDeviceDDIProtocolVersion": int64(COREDEVICE_PROTOCOL_VERSION),
+      "CoreDevice.coreDeviceVersion": {
+        components: [uint64(COREDEVICE_VERSION_MAJOR), uint64(COREDEVICE_VERSION_MINOR)],
+        originalComponentsCount: int64(2n),
+        stringValue: COREDEVICE_VERSION_STRING,
+      },
+      "CoreDevice.deviceIdentifier": randomUUID(),
+      "CoreDevice.featureIdentifier": featureIdentifier,
+      "CoreDevice.action": {},
+      ...(actionIdentifier ? { "CoreDevice.actionIdentifier": actionIdentifier } : {}),
+      "CoreDevice.input": input,
+      "CoreDevice.invocationIdentifier": randomUUID(),
+    },
+    true,
+  );
+  const response = await channel.receiveResponse(timeoutMs, signal);
+  const output = asXpcDictionary(response["CoreDevice.output"]);
+  if (output) return output;
+  throw new CoreDeviceServiceError(
+    formatCoreDeviceError(response["CoreDevice.error"], featureIdentifier),
+  );
+}
+
+export async function launchApp(
+  udid: string,
+  bundleId: string,
+  options?: { fresh?: boolean; signal?: AbortSignal },
+): Promise<void> {
+  await withServiceChannel(
+    udid,
+    (endpoint) => endpoint.appServicePort,
+    APP_SERVICE_NAME,
+    options?.signal,
+    async (channel) => {
+      await invokeCoreDevice(
+        channel,
+        LAUNCH_APP_FEATURE,
+        {
+          applicationSpecifier: { bundleIdentifier: { _0: bundleId } },
+          options: {
+            arguments: [],
+            environmentVariables: {},
+            standardIOUsesPseudoterminals: true,
+            startStopped: false,
+            terminateExisting: Boolean(options?.fresh),
+            user: { shortName: "mobile" },
+            platformSpecificOptions: EMPTY_XML_PLIST_BYTES,
+          },
+          standardIOIdentifiers: {},
+        },
+        undefined,
+        COREDEVICE_RPC_TIMEOUT_MS,
+        options?.signal,
+      );
+    },
+  );
+}
+
+function extractSizePair(value: XpcValue | undefined): [number, number] | undefined {
+  if (Array.isArray(value) && value.length >= 2) {
+    const width = extractXpcNumber(value[0]);
+    const height = extractXpcNumber(value[1]);
+    if (width !== undefined && height !== undefined && width > 0 && height > 0) {
+      return [width, height];
+    }
+    return undefined;
+  }
+  const sizeDict = asXpcDictionary(value);
+  if (sizeDict) {
+    const width = extractXpcNumber(sizeDict.width);
+    const height = extractXpcNumber(sizeDict.height);
+    if (width !== undefined && height !== undefined && width > 0 && height > 0) {
+      return [width, height];
+    }
+  }
+  return undefined;
+}
+
+function isRotatedOrientation(orientation: XpcValue | undefined): boolean {
+  if (typeof orientation === "string") {
+    return orientation === "rot90" || orientation === "rot270";
+  }
+  const orientationDict = asXpcDictionary(orientation);
+  return (
+    orientationDict !== undefined && ("rot90" in orientationDict || "rot270" in orientationDict)
+  );
+}
+
+function parseBacklightScreenOn(backlightState: XpcValue | undefined): boolean | null {
+  if (backlightState === "activeOn") return true;
+  if (backlightState === "off") return false;
+  const stateDict = asXpcDictionary(backlightState);
+  if (stateDict) {
+    if ("activeOn" in stateDict) return true;
+    if ("off" in stateDict) return false;
+  }
+  return null;
+}
+
+function parseDisplayInfo(output: XpcDictionary): IosDisplayInfo {
+  let display: XpcDictionary | undefined;
+  if (Array.isArray(output.displays)) {
+    const displays = output.displays
+      .map((entry) => asXpcDictionary(entry))
+      .filter((entry): entry is XpcDictionary => entry !== undefined);
+    display =
+      displays.find((entry) => entry.external !== true && entry.primary === true) ??
+      displays.find((entry) => entry.external !== true) ??
+      displays[0];
+  } else {
+    display = asXpcDictionary(output.display) ?? output;
+  }
+  if (!display) {
+    throw new CoreDeviceServiceError("CoreDevice DeviceInfo returned no displays.");
+  }
+
+  const currentMode = asXpcDictionary(display.currentMode);
+  const rawSize = extractSizePair(display.nativeSize) ?? extractSizePair(currentMode?.size);
+  if (!rawSize) {
+    throw new CoreDeviceServiceError("CoreDevice DeviceInfo returned no display size.");
+  }
+
+  const rotated = isRotatedOrientation(display.currentOrientation);
+  const nativeWidth = Math.round(rotated ? rawSize[1] : rawSize[0]);
+  const nativeHeight = Math.round(rotated ? rawSize[0] : rawSize[1]);
+  const rawScale =
+    extractXpcNumber(display.pointScale) ?? extractXpcNumber(currentMode?.preferredUIScale);
+  const pointScale = rawScale !== undefined && rawScale > 0 ? rawScale : 2;
+  return {
+    nativeWidth,
+    nativeHeight,
+    width: Math.max(1, Math.round(nativeWidth / pointScale)),
+    height: Math.max(1, Math.round(nativeHeight / pointScale)),
+    pointScale,
+    screenOn: parseBacklightScreenOn(display.backlightState),
+  };
+}
+
+export async function getDisplayInfo(udid: string, signal?: AbortSignal): Promise<IosDisplayInfo> {
+  return withServiceChannel(
+    udid,
+    (endpoint) => endpoint.deviceInfoPort,
+    DEVICE_INFO_SERVICE_NAME,
+    signal,
+    async (channel) => {
+      const output = await invokeCoreDevice(
+        channel,
+        GET_DISPLAY_INFO_FEATURE,
+        {},
+        undefined,
+        COREDEVICE_RPC_TIMEOUT_MS,
+        signal,
+      );
+      return parseDisplayInfo(output);
+    },
+  );
+}
+
+async function capturePngOnChannel(
+  channel: RemoteXpcChannel,
+  signal?: AbortSignal,
+): Promise<Uint8Array> {
+  const output = await invokeCoreDevice(
+    channel,
+    CAPTURE_SCREENSHOT_FEATURE,
+    { requestedFormat: "png" },
+    CAPTURE_SCREENSHOT_ACTION,
+    COREDEVICE_RPC_TIMEOUT_MS,
+    signal,
+  );
+  if (!(output.image instanceof Uint8Array) || output.image.byteLength === 0) {
+    throw new CoreDeviceServiceError("CoreDevice ScreenCaptureService returned no image bytes.");
+  }
+  return output.image;
+}
+
+export async function captureScreenshot(udid: string, signal?: AbortSignal): Promise<Uint8Array> {
+  return withServiceChannel(
+    udid,
+    (endpoint) => endpoint.screenCapturePort,
+    SCREEN_CAPTURE_SERVICE_NAME,
+    signal,
+    (channel) => capturePngOnChannel(channel, signal),
+  );
+}
+
+class CoreDeviceScreenCaptureClient implements IosScreenCaptureClient {
+  constructor(private readonly channel: RemoteXpcChannel) {}
+
+  get isOpen(): boolean {
+    return this.channel.isOpen;
+  }
+
+  capture(signal?: AbortSignal): Promise<Uint8Array> {
+    return capturePngOnChannel(this.channel, signal);
+  }
+
+  close(): void {
+    this.channel.close();
+  }
+}
+
+export async function openScreenCapture(
+  udid: string,
+  signal?: AbortSignal,
+): Promise<IosScreenCaptureClient> {
+  const { channel } = await connectServiceChannel(
+    udid,
+    (endpoint) => endpoint.screenCapturePort,
+    SCREEN_CAPTURE_SERVICE_NAME,
+    signal,
+    false,
+  );
+  return new CoreDeviceScreenCaptureClient(channel);
+}
+
+export async function setPasteboardText(
+  udid: string,
+  text: string,
+  signal?: AbortSignal,
+): Promise<void> {
+  const utf8Bytes = textEncoder.encode(text);
+  await withServiceChannel(
+    udid,
+    (endpoint) => endpoint.pasteboardPort,
+    PASTEBOARD_SERVICE_NAME,
+    signal,
+    async (channel) => {
+      // [NOTE] PasteboardService uses direct command dictionaries rather than the CoreDevice.featureIdentifier envelope.
+      channel.sendRequest(
+        {
+          command: "SET",
+          pasteboardName: "general",
+          items: [
+            {
+              types: ["public.utf8-plain-text", "public.plain-text", "public.text"],
+              data: {
+                "public.utf8-plain-text": { data: utf8Bytes },
+                "public.plain-text": { data: utf8Bytes },
+                "public.text": { data: utf8Bytes },
+              },
+            },
+          ],
+          sourceMetadata: null,
+        },
+        true,
+      );
+      const response = await channel.receiveResponse(COREDEVICE_RPC_TIMEOUT_MS, signal);
+      if (response.error !== undefined && response.error !== null) {
+        throw new CoreDeviceServiceError(
+          formatCoreDeviceError(response.error, PASTEBOARD_SERVICE_NAME),
+        );
+      }
+    },
+  );
 }
