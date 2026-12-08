@@ -10,12 +10,14 @@ import {
   symlink,
   writeFile,
 } from "node:fs/promises";
+import type { Socket } from "node:net";
 import { homedir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { promisify } from "node:util";
 import { appleDeveloperDirectory } from "./apple-devices";
 import * as env from "./env";
 import type { ActionFlags, Phone, Selector } from "./types";
+import { connectTcp, connectUsbPort, WdaClient, WdaHttpError } from "./usbmux";
 
 const exec = promisify(execFile);
 
@@ -258,15 +260,110 @@ async function writeAtomic(file: string, bytes: Uint8Array): Promise<string> {
   }
 }
 
+const WDA_SETTINGS = {
+  screenshotQuality: 1,
+  shouldUseCompactResponses: false,
+  elementResponseAttributes:
+    "type,rect,enabled,label,attribute/name,attribute/value,attribute/hittable",
+};
+
+type DirectSession = {
+  kind: "direct";
+  client: WdaClient;
+  sessionId: string;
+  prefix: string;
+  settingsApplied: boolean;
+};
+
+type AppiumSession = {
+  kind: "appium";
+  endpoint: string;
+};
+
+type IosSession = DirectSession | AppiumSession;
+
+function shouldTryDirectWda(): boolean {
+  if (process.env.AGENT_PHONE_IOS_DIRECT === "0") return false;
+  if (process.env.AGENT_PHONE_IOS_DIRECT === "1") return true;
+  if (process.env.AGENT_PHONE_USBMUX_SOCKET?.trim() || process.env.AGENT_PHONE_WDA_SOCKET?.trim()) {
+    return true;
+  }
+  const rawAppium = process.env.AGENT_PHONE_APPIUM_URL?.trim();
+  if (rawAppium) {
+    const normalized = rawAppium.replace(/\/+$/, "");
+    if (normalized !== "http://127.0.0.1:4723" && normalized !== "http://localhost:4723") {
+      return false;
+    }
+  }
+  return true;
+}
+
 export class IPhone implements Phone {
-  private session?: Promise<string>;
+  private session?: Promise<IosSession>;
+  private appiumSession?: Promise<AppiumSession>;
 
   constructor(
     private readonly udid: string,
     private readonly physical: boolean,
   ) {}
 
-  private async start(): Promise<string> {
+  private async startDirect(): Promise<DirectSession> {
+    let socket: Socket;
+    if (this.physical) {
+      const socketPath =
+        process.env.AGENT_PHONE_USBMUX_SOCKET?.trim() ||
+        process.env.AGENT_PHONE_WDA_SOCKET?.trim() ||
+        "/var/run/usbmuxd";
+      socket = await connectUsbPort(this.udid, 8100, socketPath, 1000);
+    } else {
+      const { wdaLocalPort } = await allocateIosPorts(this.udid);
+      socket = await connectTcp("127.0.0.1", wdaLocalPort, 500);
+    }
+    const client = new WdaClient(socket);
+    try {
+      const status = await client.request<Record<string, unknown>>(
+        "GET",
+        "/status",
+        undefined,
+        1500,
+      );
+      let sessionId =
+        status.sessionId ||
+        (typeof status.value?.sessionId === "string" && status.value.sessionId
+          ? status.value.sessionId
+          : undefined);
+      let settingsApplied = false;
+      if (!sessionId) {
+        const created = await client.request<{ sessionId?: string }>(
+          "POST",
+          "/session",
+          { capabilities: { alwaysMatch: {} } },
+          15_000,
+        );
+        sessionId = created.sessionId || created.value?.sessionId;
+        if (!sessionId) throw new Error("WDA returned no session ID.");
+        await client.request(
+          "POST",
+          `/session/${encodeURIComponent(sessionId)}/appium/settings`,
+          { settings: WDA_SETTINGS },
+          5_000,
+        );
+        settingsApplied = true;
+      }
+      return {
+        kind: "direct",
+        client,
+        sessionId,
+        prefix: `/session/${encodeURIComponent(sessionId)}`,
+        settingsApplied,
+      };
+    } catch (error) {
+      client.close();
+      throw error;
+    }
+  }
+
+  private async startAppium(): Promise<AppiumSession> {
     const base = env.appiumUrl();
     const alwaysMatch = await buildIosCapabilities(this.udid, this.physical);
     const session = await request<{ sessionId: string }>(
@@ -276,40 +373,91 @@ export class IPhone implements Phone {
       300_000,
     );
     if (!session?.sessionId) throw new Error("Appium returned no session ID.");
-    return `${base}/session/${encodeURIComponent(session.sessionId)}`;
+    return {
+      kind: "appium",
+      endpoint: `${base}/session/${encodeURIComponent(session.sessionId)}`,
+    };
+  }
+
+  private async start(): Promise<IosSession> {
+    if (shouldTryDirectWda()) {
+      try {
+        return await this.startDirect();
+      } catch {
+        // Fall back transparently to Appium when WDA is not running yet.
+      }
+    }
+    return this.startAppium();
   }
 
   async close(): Promise<void> {
-    if (!this.session) return;
-    const endpoint = await this.session.catch(() => undefined);
+    const primary = this.session ? await this.session.catch(() => undefined) : undefined;
+    const fallback = this.appiumSession
+      ? await this.appiumSession.catch(() => undefined)
+      : undefined;
     this.session = undefined;
-    if (endpoint) await request(endpoint, "DELETE");
+    this.appiumSession = undefined;
+    if (primary?.kind === "direct") {
+      // Leave the WDA session warm on-device for the next CLI call.
+      primary.client.close();
+    } else if (primary?.kind === "appium") {
+      await request(primary.endpoint, "DELETE");
+    }
+    if (fallback && (primary?.kind !== "appium" || primary.endpoint !== fallback.endpoint)) {
+      await request(fallback.endpoint, "DELETE");
+    }
   }
 
-  private ensureSession(): Promise<string> {
+  private ensureSession(): Promise<IosSession> {
     if (!this.session) this.session = this.start();
     return this.session;
   }
 
-  private async call<T>(path: string, body?: unknown): Promise<T> {
-    const session = await this.ensureSession();
-    return request<T>(`${session}${path}`, body === undefined ? "GET" : "POST", body);
+  private async ensureAppiumSession(): Promise<AppiumSession> {
+    if (this.session) {
+      const existing = await this.session;
+      if (existing.kind === "appium") return existing;
+    }
+    if (!this.appiumSession) this.appiumSession = this.startAppium();
+    return this.appiumSession;
   }
 
-  private mobile<T>(name: string, args?: object) {
-    return this.call<T>("/execute/sync", { script: `mobile: ${name}`, args: args ? [args] : [] });
+  private async call<T>(path: string, body?: unknown): Promise<T> {
+    const session = await this.ensureSession();
+    if (session.kind === "direct") {
+      const reply = await session.client.request<T>(
+        body === undefined ? "GET" : "POST",
+        `${session.prefix}${path}`,
+        body,
+      );
+      return reply.value;
+    }
+    return request<T>(`${session.endpoint}${path}`, body === undefined ? "GET" : "POST", body);
+  }
+
+  private mobileOn<T>(session: AppiumSession, name: string, args?: object): Promise<T> {
+    return request<T>(`${session.endpoint}/execute/sync`, "POST", {
+      script: `mobile: ${name}`,
+      args: args ? [args] : [],
+    });
   }
 
   private async active(): Promise<Element | undefined> {
     try {
       return await this.call<Element>("/element/active");
     } catch (error) {
-      if (error instanceof AppiumError && error.code === "no such element") return undefined;
+      if (
+        (error instanceof AppiumError || error instanceof WdaHttpError) &&
+        error.code === "no such element"
+      ) {
+        return undefined;
+      }
       throw error;
     }
   }
 
   private async controls(on?: Selector) {
+    const session = await this.ensureSession();
     const quoted = (value: string) => `"${value.replaceAll("\\", "\\\\").replaceAll('"', '\\"')}"`;
     const terms = ["visible == 1"];
     if (on?.id !== undefined) terms.push(`name == ${quoted(on.id)}`);
@@ -317,10 +465,30 @@ export class IPhone implements Phone {
       const value = quoted(on.text);
       terms.push(`(label == ${value} OR value == ${value})`);
     }
-    const found = await this.call<Element[]>("/elements", {
-      using: "-ios predicate string",
-      value: terms.join(" AND "),
-    });
+    const predicate = terms.join(" AND ");
+    let found: Element[];
+    if (session.kind === "direct") {
+      const query = { using: "predicate string", value: predicate };
+      found = (await session.client.request<Element[]>("POST", `${session.prefix}/elements`, query))
+        .value;
+      if (found.length > 0 && !found[0]?.rect && !session.settingsApplied) {
+        await session.client.request(
+          "POST",
+          `${session.prefix}/appium/settings`,
+          { settings: WDA_SETTINGS },
+          5_000,
+        );
+        session.settingsApplied = true;
+        found = (
+          await session.client.request<Element[]>("POST", `${session.prefix}/elements`, query)
+        ).value;
+      }
+    } else {
+      found = await request<Element[]>(`${session.endpoint}/elements`, "POST", {
+        using: "-ios predicate string",
+        value: predicate,
+      });
+    }
     return found.filter((e) => {
       const control = row(e);
       return (
@@ -340,16 +508,51 @@ export class IPhone implements Phone {
     flags: ActionFlags = {},
   ): Promise<unknown> {
     if (command === "state") {
-      const info = await this.mobile<{ bundleId: string }>("activeAppInfo");
-      const keyboard = await this.mobile<boolean>("isKeyboardShown");
-      const locked = await this.mobile<boolean>("isLocked");
+      const session = await this.ensureSession();
+      if (session.kind === "direct") {
+        const info = (
+          await session.client.request<{ bundleId: string }>("GET", "/wda/activeAppInfo")
+        ).value;
+        const locked = Boolean((await session.client.request<boolean>("GET", "/wda/locked")).value);
+        const keyboards = (
+          await session.client.request<unknown[]>("POST", `${session.prefix}/elements`, {
+            using: "class name",
+            value: "XCUIElementTypeKeyboard",
+          })
+        ).value;
+        return {
+          screenOn: null,
+          locked,
+          app: info.bundleId,
+          keyboard: Array.isArray(keyboards) && keyboards.length > 0,
+        };
+      }
+      const info = await this.mobileOn<{ bundleId: string }>(session, "activeAppInfo");
+      const keyboard = await this.mobileOn<boolean>(session, "isKeyboardShown");
+      const locked = await this.mobileOn<boolean>(session, "isLocked");
       return { screenOn: null, locked, app: info.bundleId, keyboard };
     }
     if (command === "screenshot") {
       const file = words[0];
       if (!file) throw new Error("invalid_remote_path");
-      const { width, height } = await this.call<{ width: number; height: number }>("/window/rect");
-      const image = await saveJpeg(file, await this.call<string>("/screenshot"));
+      const session = await this.ensureSession();
+      if (session.kind === "direct") {
+        const { width, height } = (
+          await session.client.request<{ width: number; height: number }>(
+            "GET",
+            `${session.prefix}/window/size`,
+          )
+        ).value;
+        const encoded = (await session.client.request<string>("GET", "/screenshot")).value;
+        const image = await saveJpeg(file, encoded);
+        return { ...image, points: { width, height } };
+      }
+      const { width, height } = await request<{ width: number; height: number }>(
+        `${session.endpoint}/window/rect`,
+        "GET",
+      );
+      const encoded = await request<string>(`${session.endpoint}/screenshot`, "GET");
+      const image = await saveJpeg(file, encoded);
       return { ...image, points: { width, height } };
     }
     if (command === "wait") {
@@ -374,25 +577,46 @@ export class IPhone implements Phone {
     if (command === "open") {
       const bundleId = words[0] ?? "";
       if (!bundleIdPattern.test(bundleId)) throw new Error("invalid_bundle_id");
-      await this.ensureSession();
+      const session = await this.ensureSession();
       await beforeInput();
-      if (flags.fresh) {
-        await this.mobile("terminateApp", { bundleId }).catch(() => {});
+      if (session.kind === "direct") {
+        if (flags.fresh) {
+          await session.client
+            .request("POST", `${session.prefix}/wda/apps/terminate`, { bundleId })
+            .catch(() => {});
+        }
+        await session.client.request("POST", `${session.prefix}/wda/apps/launch`, { bundleId });
+        return null;
       }
-      await this.mobile("launchApp", { bundleId });
+      if (flags.fresh) {
+        await this.mobileOn(session, "terminateApp", { bundleId }).catch(() => {});
+      }
+      await this.mobileOn(session, "launchApp", { bundleId });
       return null;
     }
     if (command === "key") {
       const resolved = resolveIosKey(words[0] ?? "");
       if (flags.meta !== undefined) throw new Error("unsupported_ios_key_meta");
-      await this.ensureSession();
+      const session = await this.ensureSession();
       await beforeInput();
+      if (session.kind === "direct") {
+        if (resolved.kind === "button") {
+          await session.client.request("POST", `${session.prefix}/wda/pressButton`, {
+            name: resolved.name,
+          });
+        } else if (resolved.kind === "lock") {
+          await session.client.request("POST", `${session.prefix}/wda/lock`, {});
+        } else {
+          await session.client.request("POST", `${session.prefix}/wda/unlock`, {});
+        }
+        return null;
+      }
       if (resolved.kind === "button") {
-        await this.mobile("pressButton", { name: resolved.name });
+        await this.mobileOn(session, "pressButton", { name: resolved.name });
       } else if (resolved.kind === "lock") {
-        await this.mobile("lock");
+        await this.mobileOn(session, "lock");
       } else {
-        await this.mobile("unlock");
+        await this.mobileOn(session, "unlock");
       }
       return null;
     }
@@ -411,9 +635,9 @@ export class IPhone implements Phone {
           timeout: 60_000,
         });
       } else {
-        await this.ensureSession();
+        const appium = await this.ensureAppiumSession();
         await beforeInput();
-        await this.mobile("pushFile", {
+        await this.mobileOn(appium, "pushFile", {
           remotePath,
           payload: Buffer.from(data).toString("base64"),
         });
@@ -429,9 +653,9 @@ export class IPhone implements Phone {
       const remotePath = words[0] ?? "";
       const localPath = resolve(words[1] ?? "");
       validateIosRemotePath(remotePath);
-      await this.ensureSession();
+      const appium = await this.ensureAppiumSession();
       await beforeInput();
-      const encoded = await this.mobile<string>("pullFile", { remotePath });
+      const encoded = await this.mobileOn<string>(appium, "pullFile", { remotePath });
       const data = Buffer.from(encoded, "base64");
       const path = await writeAtomic(localPath, data);
       return { remote: remotePath, path, bytes: data.length };

@@ -1,9 +1,12 @@
 import { afterEach, beforeEach, expect, mock, test } from "bun:test";
 import { chmod, mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { createServer as createHttpServer, type Server as HttpServer } from "node:http";
+import { createConnection, createServer, type Server } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import * as env from "../src/env";
 import { buildIosCapabilities, IPhone, resolveIosKey, validateIosRemotePath } from "../src/ios";
+import { encodeXmlPlist, parseXmlPlist } from "../src/usbmux";
 
 const key = "element-6066-11e4-a52e-4f735466cecf";
 const field = {
@@ -26,6 +29,9 @@ const button = {
 
 const envKeys = [
   "AGENT_PHONE_APPIUM_URL",
+  "AGENT_PHONE_USBMUX_SOCKET",
+  "AGENT_PHONE_WDA_SOCKET",
+  "AGENT_PHONE_IOS_DIRECT",
   "XDG_CACHE_HOME",
   "AGENT_PHONE_IOS_TEAM_ID",
   "AGENT_PHONE_IOS_SIGNING_ID",
@@ -444,3 +450,291 @@ test.skipIf(process.platform !== "darwin")(
     expect(bytes.subarray(-2).toString("hex")).toBe("ffd9");
   },
 );
+
+function framePlist(xml: string, tag = 1): Buffer {
+  const body = Buffer.from(xml, "utf8");
+  const header = Buffer.alloc(16);
+  header.writeUInt32LE(16 + body.length, 0);
+  header.writeUInt32LE(1, 4);
+  header.writeUInt32LE(8, 8);
+  header.writeUInt32LE(tag, 12);
+  return Buffer.concat([header, body]);
+}
+
+async function startMockUsbmuxWda(
+  socketPath: string,
+  udid: string,
+  handler?: (call: Call) => { status?: number; sessionId?: string | null; value: unknown },
+): Promise<{ wdaCalls: Call[]; stop: () => Promise<void> }> {
+  const wdaCalls: Call[] = [];
+  let httpServer: HttpServer | undefined;
+  let wdaPort: number | undefined;
+
+  if (handler) {
+    httpServer = createHttpServer((req, res) => {
+      const chunks: Buffer[] = [];
+      req.on("data", (c) => chunks.push(c));
+      req.on("end", () => {
+        const raw = Buffer.concat(chunks).toString("utf8");
+        const body = raw ? (JSON.parse(raw) as Record<string, unknown>) : {};
+        const call: Call = {
+          path: req.url ?? "/",
+          method: req.method ?? "GET",
+          body,
+        };
+        wdaCalls.push(call);
+        const reply = handler(call);
+        const payload = JSON.stringify({
+          ...(reply.sessionId !== undefined ? { sessionId: reply.sessionId } : {}),
+          value: reply.value,
+        });
+        res.writeHead(reply.status ?? 200, {
+          "Content-Type": "application/json",
+          "Content-Length": Buffer.byteLength(payload),
+        });
+        res.end(payload);
+      });
+    });
+    await new Promise<void>((resolve) => httpServer?.listen(0, "127.0.0.1", resolve));
+    const addr = httpServer.address();
+    if (!addr || typeof addr === "string") throw new Error("unexpected address");
+    wdaPort = addr.port;
+  }
+
+  const muxServer: Server = await new Promise((resolve, reject) => {
+    const srv = createServer((client) => {
+      let buf: Buffer = Buffer.alloc(0);
+      let tunneled = false;
+
+      const onData = (chunk: Buffer) => {
+        if (tunneled) return;
+        buf = buf.length ? Buffer.concat([buf, chunk]) : chunk;
+        if (buf.length < 16) return;
+        const total = buf.readUInt32LE(0);
+        if (buf.length < total) return;
+        const tag = buf.readUInt32LE(12);
+        const req = parseXmlPlist(buf.subarray(16, total).toString("utf8")) as Record<
+          string,
+          unknown
+        >;
+        const trailing = buf.subarray(total);
+        buf = Buffer.alloc(0);
+
+        if (req.MessageType === "ListDevices") {
+          const listXml = [
+            '<?xml version="1.0" encoding="UTF-8"?>',
+            '<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">',
+            `<plist version="1.0"><dict><key>DeviceList</key><array><dict><key>DeviceID</key><integer>5</integer><key>Properties</key><dict><key>ConnectionType</key><string>USB</string><key>DeviceID</key><integer>5</integer><key>SerialNumber</key><string>${udid.replaceAll("-", "")}</string></dict></dict></array></dict></plist>`,
+          ].join("\n");
+          client.write(framePlist(listXml, tag));
+          return;
+        }
+        if (req.MessageType === "Connect") {
+          if (!wdaPort) {
+            client.write(framePlist(encodeXmlPlist({ MessageType: "Result", Number: 3 }), tag));
+            return;
+          }
+          const upstream = createConnection({ host: "127.0.0.1", port: wdaPort }, () => {
+            tunneled = true;
+            client.off("data", onData);
+            client.write(framePlist(encodeXmlPlist({ MessageType: "Result", Number: 0 }), tag));
+            if (trailing.length > 0) upstream.write(trailing);
+            client.pipe(upstream);
+            upstream.pipe(client);
+          });
+          upstream.on("error", () => {
+            client.write(framePlist(encodeXmlPlist({ MessageType: "Result", Number: 3 }), tag));
+            client.end();
+          });
+          client.on("close", () => upstream.destroy());
+        }
+      };
+      client.on("data", onData);
+    });
+    srv.on("error", reject);
+    srv.listen(socketPath, () => resolve(srv));
+  });
+
+  return {
+    wdaCalls,
+    stop: async () => {
+      await new Promise<void>((resolve) => muxServer.close(() => resolve()));
+      if (httpServer) {
+        await new Promise<void>((resolve) => httpServer.close(() => resolve()));
+      }
+    },
+  };
+}
+
+test("physical IPhone uses direct usbmuxd WDA without touching Appium and keeps the session warm on close", async () => {
+  const udid = "00008110-001234567890001E";
+  const sockPath = join(cache, "usbmuxd");
+  const jpeg = Buffer.from([0xff, 0xd8, 0xff, 0xe0, 0xff, 0xd9]).toString("base64");
+  let activeSid: string | null = null;
+
+  appium(() => {
+    throw new Error("Appium should not be called while direct WDA is healthy");
+  });
+
+  const mockWda = await startMockUsbmuxWda(sockPath, udid, ({ method, path, body }) => {
+    if (method === "GET" && path === "/status") {
+      return { sessionId: activeSid, value: { ready: true } };
+    }
+    if (method === "POST" && path === "/session") {
+      activeSid = "wda-warm-1";
+      return { sessionId: activeSid, value: { sessionId: activeSid } };
+    }
+    if (path === "/session/wda-warm-1/appium/settings") return { value: {} };
+    if (path === "/wda/activeAppInfo") return { value: { bundleId: "com.apple.Preferences" } };
+    if (path === "/wda/locked") return { value: false };
+    if (path === "/session/wda-warm-1/elements") {
+      if (body.using === "class name" && body.value === "XCUIElementTypeKeyboard") {
+        return { value: [{ [key]: "kb" }] };
+      }
+      return { value: [field, button] };
+    }
+    if (path === "/session/wda-warm-1/element/active") {
+      return { status: 404, value: { error: "no such element", message: "none" } };
+    }
+    if (path === "/session/wda-warm-1/wda/apps/terminate") {
+      return { status: 500, value: { error: "unknown error", message: "not running" } };
+    }
+    if (path === "/session/wda-warm-1/window/size") return { value: { width: 393, height: 852 } };
+    if (path === "/screenshot") return { value: jpeg };
+    return { value: null };
+  });
+
+  process.env.AGENT_PHONE_USBMUX_SOCKET = sockPath;
+  const usbPhone = new IPhone(udid, true);
+  try {
+    expect(await usbPhone.drive("state", [], undefined, beforeInput)).toEqual({
+      screenOn: null,
+      locked: false,
+      app: "com.apple.Preferences",
+      keyboard: true,
+    });
+    await usbPhone.drive("open", ["com.example.app"], undefined, beforeInput);
+    await usbPhone.drive("open", ["com.example.app"], undefined, beforeInput, { fresh: true });
+    await usbPhone.drive("key", ["HOME"], undefined, beforeInput);
+    await usbPhone.drive("key", ["LOCK"], undefined, beforeInput);
+    await usbPhone.drive("key", ["UNLOCK"], undefined, beforeInput);
+
+    const shotPath = join(cache, "direct.jpg");
+    expect(await usbPhone.drive("screenshot", [shotPath], undefined, beforeInput)).toEqual({
+      path: shotPath,
+      bytes: 6,
+      points: { width: 393, height: 852 },
+    });
+
+    await usbPhone.drive("tap", ["100", "200"], undefined, beforeInput);
+    const ui = (await usbPhone.drive("ui", [], undefined, beforeInput)) as {
+      elements: Array<{ id: string }>;
+    };
+    expect(ui.elements.map((e) => e.id)).toEqual(["query", "go"]);
+
+    await usbPhone.drive("tap", [], { id: "go" }, beforeInput);
+    await usbPhone.close();
+
+    // Zero Appium calls and zero DELETE /session calls to WDA.
+    expect(calls).toHaveLength(0);
+    expect(mockWda.wdaCalls.some((c) => c.method === "DELETE")).toBe(false);
+    expect(mockWda.wdaCalls.filter((c) => c.path === "/session")).toHaveLength(1);
+    expect(mockWda.wdaCalls.filter((c) => c.path.endsWith("/appium/settings"))).toHaveLength(1);
+    expect(
+      mockWda.wdaCalls.find(
+        (c) => c.path === "/session/wda-warm-1/elements" && c.body.using === "predicate string",
+      ),
+    ).toBeDefined();
+    expect(
+      mockWda.wdaCalls.filter((c) => c.path.includes("/wda/apps/")).map((c) => c.path),
+    ).toEqual([
+      "/session/wda-warm-1/wda/apps/launch",
+      "/session/wda-warm-1/wda/apps/terminate",
+      "/session/wda-warm-1/wda/apps/launch",
+    ]);
+    expect(
+      mockWda.wdaCalls
+        .filter(
+          (c) =>
+            c.path.includes("/wda/pressButton") ||
+            c.path.endsWith("/wda/lock") ||
+            c.path.endsWith("/wda/unlock"),
+        )
+        .map((c) => ({ path: c.path, body: c.body })),
+    ).toEqual([
+      { path: "/session/wda-warm-1/wda/pressButton", body: { name: "home" } },
+      { path: "/session/wda-warm-1/wda/lock", body: {} },
+      { path: "/session/wda-warm-1/wda/unlock", body: {} },
+    ]);
+
+    // A second CLI invocation reuses the warm WDA session without POST /session or /appium/settings.
+    const countBefore = mockWda.wdaCalls.length;
+    const usbPhone2 = new IPhone(udid, true);
+    try {
+      await usbPhone2.drive("key", ["HOME"], undefined, beforeInput);
+    } finally {
+      await usbPhone2.close();
+    }
+    const secondRun = mockWda.wdaCalls.slice(countBefore);
+    expect(secondRun.map((c) => `${c.method} ${c.path}`)).toEqual([
+      "GET /status",
+      "POST /session/wda-warm-1/wda/pressButton",
+    ]);
+  } finally {
+    await usbPhone.close();
+    await mockWda.stop();
+  }
+});
+
+test("falls back transparently to Appium when direct WDA is unreachable and routes push/pull via Appium", async () => {
+  const udid = "00008110-001234567890001F";
+  const sockPath = join(cache, "usbmuxd-down");
+
+  appium(({ body }) => {
+    if (body.script === "mobile: activeAppInfo")
+      return value({ bundleId: "com.apple.springboard" });
+    if (body.script === "mobile: isKeyboardShown") return value(false);
+    if (body.script === "mobile: isLocked") return value(false);
+    if (body.script === "mobile: pushFile") return value(null);
+    return value(null);
+  });
+
+  // Mock usbmuxd returns Number=3 (WDA not running on port 8100).
+  const muxDown = await startMockUsbmuxWda(sockPath, udid);
+  process.env.AGENT_PHONE_USBMUX_SOCKET = sockPath;
+  const usbPhone = new IPhone(udid, true);
+  try {
+    expect(await usbPhone.drive("state", [], undefined, beforeInput)).toEqual({
+      screenOn: null,
+      locked: false,
+      app: "com.apple.springboard",
+      keyboard: false,
+    });
+    expect(calls.filter((c) => c.path === "/session")).toHaveLength(1);
+    await usbPhone.close();
+    expect(calls.at(-1)).toMatchObject({ method: "DELETE", path: `/session/${udid}` });
+  } finally {
+    await usbPhone.close();
+    await muxDown.stop();
+  }
+
+  // Even when direct WDA is up, non-simctl push routes directly to Appium.
+  calls.length = 0;
+  const sockUp = join(cache, "usbmuxd-up");
+  const muxUp = await startMockUsbmuxWda(sockUp, udid, ({ path }) => {
+    if (path === "/status") return { sessionId: "warm-2", value: { ready: true } };
+    return { value: null };
+  });
+  process.env.AGENT_PHONE_USBMUX_SOCKET = sockUp;
+  const src = join(cache, "upload.bin");
+  await writeFile(src, "hello-ios");
+  const usbPhone2 = new IPhone(udid, true);
+  try {
+    await usbPhone2.drive("push", [src, "/tmp/upload.bin"], undefined, beforeInput);
+    expect(muxUp.wdaCalls).toHaveLength(0);
+    expect(calls.some((c) => c.body.script === "mobile: pushFile")).toBe(true);
+  } finally {
+    await usbPhone2.close();
+    await muxUp.stop();
+  }
+});
