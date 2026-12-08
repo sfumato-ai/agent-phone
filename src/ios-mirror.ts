@@ -10,6 +10,7 @@ import {
 } from "./ios";
 import type { MirrorEvent, MirrorInput, MirrorPacket } from "./types";
 import { connectTcp, connectUsbPort, WdaClient, WdaHttpError } from "./usbmux";
+import { ensureWdaRunning } from "./wda-runner";
 
 const ELEMENT_ID_KEY = "element-6066-11e4-a52e-4f735466cecf";
 const PACKET_FLAG_KEY_FRAME = 1n << 62n;
@@ -914,8 +915,22 @@ async function runHub(serial: string, hub: IosMirrorHub): Promise<void> {
       try {
         direct = await startDirectMirror(hub, target.udid, physical);
       } catch {
-        if (isClosed(hub)) return;
-        // Fall back transparently to Appium when direct WDA is unavailable.
+        if (isClosed(hub) || abort.signal.aborted) return;
+        if (process.env.AGENT_PHONE_IOS_AUTOSTART !== "0") {
+          try {
+            const ports = await allocateIosPorts(target.udid);
+            const started = await ensureWdaRunning(target.udid, physical, ports, {
+              signal: abort.signal,
+            });
+            if (isClosed(hub) || abort.signal.aborted) return;
+            if (started) {
+              direct = await startDirectMirror(hub, target.udid, physical);
+            }
+          } catch {
+            if (isClosed(hub) || abort.signal.aborted) return;
+            // Fall back transparently to Appium when direct WDA is unavailable.
+          }
+        }
       }
     }
 

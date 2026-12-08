@@ -15,8 +15,10 @@ Install Bun and Redis, then run `bun install --frozen-lockfile`. Start Redis on 
 | Target | Serial format | Requirements |
 | --- | --- | --- |
 | Android phone or emulator | `<adb-serial>` (for example `emulator-5554`) | Android SDK Platform-Tools. Turn on **USB debugging** and authorize the host on a USB phone, or start an AVD in Android Studio’s **Device Manager**. The first screen read downloads a verified UIAutomator2 helper. |
-| iPhone Simulator | `ios-sim:<UDID>` | macOS with full Xcode (`DEVELOPER_DIR=/Applications/Xcode.app/Contents/Developer`), Appium with `xcuitest` (`appium --address 127.0.0.1 --port 4723`), and a booted simulator (`xcrun simctl boot <UDID>`). |
-| Physical USB iPhone | `ios:<UDID>` | macOS with full Xcode and local Appium (`xcuitest`). Connect over USB, tap **Trust This Computer**, enable **Developer Mode** and **Enable UI Automation** on the iPhone, and set `AGENT_PHONE_IOS_TEAM_ID` for WebDriverAgent signing. |
+| iPhone Simulator | `ios-sim:<UDID>` | macOS with full Xcode (`DEVELOPER_DIR=/Applications/Xcode.app/Contents/Developer`), a booted simulator (`xcrun simctl boot <UDID>`), and local Appium (`xcuitest`) for the first WebDriverAgent build or `push`/`pull`. |
+| Physical USB iPhone | `ios:<UDID>` | macOS with full Xcode, and local Appium (`xcuitest`) for the first WebDriverAgent build or `push`/`pull`. Connect over USB, tap **Trust This Computer**, enable **Developer Mode** and **Enable UI Automation** on the iPhone, and set `AGENT_PHONE_IOS_TEAM_ID` for WebDriverAgent signing. |
+
+Warm iPhone CLI commands and `watch` talk directly to WebDriverAgent over `/var/run/usbmuxd` (USB) or localhost (Simulator), using single-shot XML `/source` and hardware MJPEG for screenshots and live mirroring. After the first Appium or Xcode build caches `*.xctestrun` under `~/.cache/agent-phone/ios/build/`, `agent-phone` auto-boots WebDriverAgent via `xcodebuild test-without-building` with no Appium server required. Set `AGENT_PHONE_IOS_DIRECT=0`, `AGENT_PHONE_IOS_MJPEG=0`, or `AGENT_PHONE_IOS_AUTOSTART=0` to disable direct WDA, MJPEG screenshots, or WDA auto-boot.
 
 ## Open Settings and check the result
 

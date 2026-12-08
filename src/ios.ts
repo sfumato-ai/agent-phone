@@ -18,7 +18,15 @@ import { SaxesParser } from "saxes";
 import { appleDeveloperDirectory } from "./apple-devices";
 import * as env from "./env";
 import type { ActionFlags, Phone, Selector } from "./types";
-import { connectTcp, connectUsbPort, grabMjpegFrame, WdaClient, WdaHttpError } from "./usbmux";
+import {
+  connectTcp,
+  connectUsbPort,
+  grabMjpegFrame,
+  usbmuxSocketPath,
+  WdaClient,
+  WdaHttpError,
+} from "./usbmux";
+import { ensureWdaRunning } from "./wda-runner";
 
 const exec = promisify(execFile);
 
@@ -586,13 +594,7 @@ type AppiumSession = {
 
 type IosSession = DirectSession | AppiumSession;
 
-export function usbmuxSocketPath(): string {
-  return (
-    process.env.AGENT_PHONE_USBMUX_SOCKET?.trim() ||
-    process.env.AGENT_PHONE_WDA_SOCKET?.trim() ||
-    "/var/run/usbmuxd"
-  );
-}
+export { usbmuxSocketPath };
 
 export function shouldTryDirectWda(): boolean {
   if (process.env.AGENT_PHONE_IOS_DIRECT === "0") return false;
@@ -713,7 +715,18 @@ export class IPhone implements Phone {
       try {
         return await this.startDirect();
       } catch {
-        // Fall back transparently to Appium when WDA is not running yet.
+        // Direct WDA is not running yet; try auto-booting from a cached .xctestrun.
+      }
+      if (process.env.AGENT_PHONE_IOS_AUTOSTART !== "0") {
+        try {
+          const ports = await allocateIosPorts(this.udid);
+          const started = await ensureWdaRunning(this.udid, this.physical, ports);
+          if (started) {
+            return await this.startDirect();
+          }
+        } catch {
+          // Fall back transparently to Appium when direct WDA auto-start is unavailable.
+        }
       }
     }
     return this.startAppium();

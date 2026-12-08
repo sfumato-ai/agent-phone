@@ -292,6 +292,14 @@ function sendPlistRequest(
   });
 }
 
+export function usbmuxSocketPath(): string {
+  return (
+    process.env.AGENT_PHONE_USBMUX_SOCKET?.trim() ||
+    process.env.AGENT_PHONE_WDA_SOCKET?.trim() ||
+    "/var/run/usbmuxd"
+  );
+}
+
 export async function listUsbDevices(
   socketPath = "/var/run/usbmuxd",
   timeoutMs = 2000,
