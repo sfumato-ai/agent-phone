@@ -1,50 +1,22 @@
-import { type SpawnOptions, spawn } from "node:child_process";
+import { spawn } from "node:child_process";
 import { readdir, stat } from "node:fs/promises";
 import { join } from "node:path";
-import { appleDeveloperDirectory } from "./apple-devices";
-import { connectTcp, connectUsbPort, usbmuxSocketPath, WdaClient } from "./usbmux";
-
-export type WdaSpawnedProcess = {
-  exitCode?: number | null;
-  unref(): void;
-  once(
-    event: "exit",
-    listener: (code: number | null, signal: NodeJS.Signals | null) => void,
-  ): unknown;
-  once(event: "error", listener: (err: Error) => void): unknown;
-  off?(
-    event: "exit",
-    listener: (code: number | null, signal: NodeJS.Signals | null) => void,
-  ): unknown;
-  off?(event: "error", listener: (err: Error) => void): unknown;
-};
-
-export type WdaSpawnFn = (
-  command: string,
-  args: readonly string[],
-  options: SpawnOptions,
-) => WdaSpawnedProcess;
-
-export type WdaStartOptions = {
-  timeoutMs?: number;
-  pollIntervalMs?: number;
-  signal?: AbortSignal;
-  developerDir?: string;
-  xcodebuildBin?: string;
-  spawn?: WdaSpawnFn;
-  probe?: () => Promise<boolean>;
-};
+import * as appleDevices from "./apple-devices";
+import * as env from "./env";
+import type { IosPorts, WdaSpawnedProcess, WdaSpawnFn, WdaStartOptions } from "./types";
+import * as usbmux from "./usbmux";
+import { WdaClient } from "./usbmux";
 
 const inflightStarts = new Map<string, Promise<boolean>>();
 
-export async function findCachedXctestrun(
+export async function findXctestrun(
   derivedDataPath: string,
   physical: boolean,
 ): Promise<string | undefined> {
-  const productsDir = join(derivedDataPath, "Build", "Products");
+  const productsDirectory = join(derivedDataPath, "Build", "Products");
   let entries: string[];
   try {
-    entries = await readdir(productsDir);
+    entries = await readdir(productsDirectory);
   } catch (error) {
     const code = (error as NodeJS.ErrnoException).code;
     if (code === "ENOENT" || code === "ENOTDIR") return undefined;
@@ -62,7 +34,7 @@ export async function findCachedXctestrun(
     } else if (!lower.includes("iphonesimulator")) {
       continue;
     }
-    const fullPath = join(productsDir, entry);
+    const fullPath = join(productsDirectory, entry);
     try {
       const info = await stat(fullPath);
       if (!info.isFile()) continue;
@@ -70,15 +42,13 @@ export async function findCachedXctestrun(
         bestMtimeMs = info.mtimeMs;
         bestPath = fullPath;
       }
-    } catch {
-      // Ignore entries that disappear or cannot be read.
-    }
+    } catch {}
   }
 
   return bestPath;
 }
 
-export async function probeDirectWda(
+export async function probe(
   udid: string,
   physical: boolean,
   wdaLocalPort: number,
@@ -87,8 +57,8 @@ export async function probeDirectWda(
   let client: WdaClient | undefined;
   try {
     const socket = physical
-      ? await connectUsbPort(udid, 8100, usbmuxSocketPath(), timeoutMs)
-      : await connectTcp("127.0.0.1", wdaLocalPort, timeoutMs);
+      ? await usbmux.connectPort(udid, 8100, env.usbmuxSocket(), timeoutMs)
+      : await usbmux.connectTcp("127.0.0.1", wdaLocalPort, timeoutMs);
     client = new WdaClient(socket);
     await client.request("GET", "/status", undefined, timeoutMs);
     return true;
@@ -119,10 +89,10 @@ function awaitWithSignal(promise: Promise<boolean>, signal?: AbortSignal): Promi
 }
 
 function runProbe(
-  probe: () => Promise<boolean>,
+  checkReady: () => Promise<boolean>,
   signal: AbortSignal | undefined,
   isExited: () => boolean,
-  setWake: (fn: (() => void) | undefined) => void,
+  setWake: (callback: (() => void) | undefined) => void,
 ): Promise<boolean> {
   if (isExited() || signal?.aborted) return Promise.resolve(false);
   return new Promise<boolean>((resolve) => {
@@ -141,7 +111,7 @@ function runProbe(
       finish(false);
       return;
     }
-    probe().then(
+    checkReady().then(
       (ready) => finish(Boolean(ready) && !isExited() && !signal?.aborted),
       () => finish(false),
     );
@@ -149,12 +119,12 @@ function runProbe(
 }
 
 function waitForPoll(
-  ms: number,
+  delayMs: number,
   signal: AbortSignal | undefined,
   isStopped: () => boolean,
-  setWake: (fn: (() => void) | undefined) => void,
+  setWake: (callback: (() => void) | undefined) => void,
 ): Promise<void> {
-  if (ms <= 0 || isStopped()) return Promise.resolve();
+  if (delayMs <= 0 || isStopped()) return Promise.resolve();
   return new Promise<void>((resolve) => {
     let settled = false;
     const finish = () => {
@@ -165,7 +135,7 @@ function waitForPoll(
       setWake(undefined);
       resolve();
     };
-    const timer = setTimeout(finish, ms);
+    const timer = setTimeout(finish, delayMs);
     setWake(finish);
     signal?.addEventListener("abort", finish, { once: true });
     if (isStopped()) finish();
@@ -175,32 +145,32 @@ function waitForPoll(
 async function startWda(
   udid: string,
   physical: boolean,
-  ports: { wdaLocalPort: number; derivedDataPath: string },
+  ports: Pick<IosPorts, "wdaLocalPort" | "derivedDataPath">,
   options?: WdaStartOptions,
 ): Promise<boolean> {
   const signal = options?.signal;
   if (signal?.aborted) return false;
 
-  const xctestrunPath = await findCachedXctestrun(ports.derivedDataPath, physical);
+  const xctestrunPath = await findXctestrun(ports.derivedDataPath, physical);
   if (!xctestrunPath || signal?.aborted) return false;
 
-  const devDir =
+  const developerDirectory =
     options?.developerDir !== undefined
       ? options.developerDir
-      : await appleDeveloperDirectory().catch(() => undefined);
+      : await appleDevices.developerDirectory().catch(() => undefined);
   if (signal?.aborted) return false;
 
-  const bin = options?.xcodebuildBin ?? "xcodebuild";
+  const binary = options?.xcodebuildBin ?? "xcodebuild";
   const args = ["test-without-building", "-xctestrun", xctestrunPath, "-destination", `id=${udid}`];
-  const env = devDir ? { ...process.env, DEVELOPER_DIR: devDir } : process.env;
-  const spawnFn: WdaSpawnFn = options?.spawn ?? spawn;
+  const processEnv = env.withDeveloperDir(developerDirectory);
+  const spawnProcess: WdaSpawnFn = options?.spawn ?? spawn;
 
   let child: WdaSpawnedProcess;
   try {
-    child = spawnFn(bin, args, {
+    child = spawnProcess(binary, args, {
       detached: true,
       stdio: "ignore",
-      env,
+      env: processEnv,
     });
   } catch {
     return false;
@@ -208,8 +178,8 @@ async function startWda(
 
   let exited = child.exitCode !== undefined && child.exitCode !== null;
   let wake: (() => void) | undefined;
-  const setWake = (fn: (() => void) | undefined) => {
-    wake = fn;
+  const setWake = (callback: (() => void) | undefined) => {
+    wake = callback;
   };
   const onExit = () => {
     exited = true;
@@ -222,12 +192,12 @@ async function startWda(
 
   const timeoutMs = options?.timeoutMs ?? 25_000;
   const pollIntervalMs = options?.pollIntervalMs ?? 250;
-  const probe = options?.probe ?? (() => probeDirectWda(udid, physical, ports.wdaLocalPort, 600));
+  const checkReady = options?.probe ?? (() => probe(udid, physical, ports.wdaLocalPort, 600));
   const deadline = Date.now() + timeoutMs;
 
   try {
     while (!exited && !signal?.aborted) {
-      if (await runProbe(probe, signal, () => exited, setWake)) {
+      if (await runProbe(checkReady, signal, () => exited, setWake)) {
         return true;
       }
       if (exited || signal?.aborted) return false;
@@ -247,13 +217,13 @@ async function startWda(
   }
 }
 
-export async function ensureWdaRunning(
+export async function ensureRunning(
   udid: string,
   physical: boolean,
-  ports: { wdaLocalPort: number; derivedDataPath: string },
+  ports: Pick<IosPorts, "wdaLocalPort" | "derivedDataPath">,
   options?: WdaStartOptions,
 ): Promise<boolean> {
-  if (process.env.AGENT_PHONE_IOS_AUTOSTART === "0") return false;
+  if (!env.iosAutostartEnabled()) return false;
   if (options?.signal?.aborted) return false;
 
   const key = `${physical ? "usb" : "sim"}:${udid}`;

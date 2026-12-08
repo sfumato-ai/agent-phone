@@ -11,22 +11,24 @@ import {
   writeFile,
 } from "node:fs/promises";
 import type { Socket } from "node:net";
-import { homedir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { promisify } from "node:util";
 import { SaxesParser } from "saxes";
-import { appleDeveloperDirectory } from "./apple-devices";
+import * as appleDevices from "./apple-devices";
 import * as env from "./env";
-import type { ActionFlags, Phone, Selector } from "./types";
-import {
-  connectTcp,
-  connectUsbPort,
-  grabMjpegFrame,
-  usbmuxSocketPath,
-  WdaClient,
-  WdaHttpError,
-} from "./usbmux";
-import { ensureWdaRunning } from "./wda-runner";
+import type {
+  ActionFlags,
+  IosKey,
+  IosPorts,
+  ParsedControl,
+  Phone,
+  Selector,
+  UiControl,
+  WdaSourceNode,
+} from "./types";
+import * as usbmux from "./usbmux";
+import { WdaClient, WdaHttpError } from "./usbmux";
+import * as wdaRunner from "./wda-runner";
 
 const exec = promisify(execFile);
 
@@ -39,6 +41,11 @@ const editTypes = new Set([
   "XCUIElementTypeSearchField",
 ]);
 
+const PNG_SIGNATURE = [0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a] as const;
+const PNG_IHDR_TYPE = [0x49, 0x48, 0x44, 0x52] as const;
+const JPEG_SOI = [0xff, 0xd8] as const;
+const JPEG_EOI = [0xff, 0xd9] as const;
+
 function isEditType(type?: string): boolean {
   if (!type) return false;
   return editTypes.has(type) || editTypes.has(`XCUIElementType${type}`);
@@ -48,32 +55,17 @@ function isTruthy(value: string | boolean | null | undefined): boolean {
   return value === true || value === "1" || value === "true";
 }
 
-export type WdaSourceNode = {
-  type?: string;
-  label?: string | null;
-  name?: string | null;
-  rawIdentifier?: string | null;
-  value?: string | number | boolean | null;
-  isEnabled?: string | boolean;
-  isFocused?: string | boolean;
-  isHittable?: string | boolean;
-  rect?: { x: number; y: number; width: number; height: number };
-  children?: WdaSourceNode[];
-};
+function hasBytesAt(bytes: Uint8Array, offset: number, expected: readonly number[]): boolean {
+  if (bytes.length < offset + expected.length) return false;
+  for (let i = 0; i < expected.length; i++) {
+    if (bytes[offset + i] !== expected[i]) return false;
+  }
+  return true;
+}
 
-export type UiControl = {
-  text: string;
-  desc: string;
-  id: string;
-  center: [number, number];
-  clickable: boolean;
-  focused: boolean;
-};
-
-export type ParsedControl = UiControl & {
-  rawLabel: string;
-  editable: boolean;
-};
+function isJpegSofMarker(marker: number): boolean {
+  return marker >= 0xc0 && marker <= 0xcf && marker !== 0xc4 && marker !== 0xc8 && marker !== 0xcc;
+}
 
 type RawControlFields = {
   type?: string;
@@ -168,9 +160,9 @@ export function parseWdaSourceXml(xml: string): ParsedControl[] {
   parser.on("opentag", ({ name, attributes }) => {
     const rawX = attributes.x;
     const rawY = attributes.y;
-    const rawW = attributes.width;
-    const rawH = attributes.height;
-    if (!rawX || !rawY || !rawW || !rawH) return;
+    const rawWidth = attributes.width;
+    const rawHeight = attributes.height;
+    if (!rawX || !rawY || !rawWidth || !rawHeight) return;
     const control = buildParsedControl({
       type: attributes.type || name,
       label: attributes.label,
@@ -182,8 +174,8 @@ export function parseWdaSourceXml(xml: string): ParsedControl[] {
       hittable: attributes.hittable,
       x: Number(rawX),
       y: Number(rawY),
-      width: Number(rawW),
-      height: Number(rawH),
+      width: Number(rawWidth),
+      height: Number(rawHeight),
     });
     if (control) controls.push(control);
   });
@@ -202,9 +194,13 @@ function toUiControl(control: ParsedControl): UiControl {
   };
 }
 
-function matchesSelector(control: ParsedControl, on?: Selector): boolean {
-  if (on?.id !== undefined && control.id !== on.id) return false;
-  if (on?.text !== undefined && control.text !== on.text && control.rawLabel !== on.text) {
+function matchesSelector(control: ParsedControl, selector?: Selector): boolean {
+  if (selector?.id !== undefined && control.id !== selector.id) return false;
+  if (
+    selector?.text !== undefined &&
+    control.text !== selector.text &&
+    control.rawLabel !== selector.text
+  ) {
     return false;
   }
   return true;
@@ -220,11 +216,6 @@ type Element = {
   enabled: boolean;
   rect: { x: number; y: number; width: number; height: number };
 };
-
-export type IosKey =
-  | { kind: "button"; name: "home" | "volumeUp" | "volumeDown" }
-  | { kind: "lock" }
-  | { kind: "unlock" };
 
 export function resolveIosKey(key: string): IosKey {
   const raw = key.trim().toUpperCase();
@@ -275,41 +266,38 @@ export function validateIosRemotePath(path: string): void {
   }
 }
 
-function iosCacheRoot(): string {
-  return join(process.env.XDG_CACHE_HOME || join(homedir(), ".cache"), "agent-phone", "ios");
-}
-
 function udidHash(udid: string): string {
   return createHash("sha256").update(udid).digest("hex");
 }
 
-export async function allocateIosPorts(udid: string): Promise<{
-  wdaLocalPort: number;
-  mjpegServerPort: number;
-  derivedDataPath: string;
-}> {
-  // WDA can outlive the client. Keep its port stable and atomically claim collisions across iPhones.
-  const hash = udidHash(udid);
-  const root = iosCacheRoot();
-  const slots = join(root, "ports");
-  await mkdir(slots, { recursive: true });
-  for (let attempts = 0; attempts < 8192; attempts++) {
-    const slot = (Number.parseInt(hash.slice(0, 6), 16) + attempts) % 8192;
+async function claimPersistentPortSlot(slotsDirectory: string, hash: string): Promise<number> {
+  const baseSlot = Number.parseInt(hash.slice(0, 6), 16);
+  for (let attempt = 0; attempt < 8192; attempt++) {
+    const slot = (baseSlot + attempt) % 8192;
     const wdaLocalPort = 20000 + slot * 2;
-    const marker = join(slots, String(wdaLocalPort));
+    const markerPath = join(slotsDirectory, String(wdaLocalPort));
     try {
-      await symlink(hash, marker);
+      await symlink(hash, markerPath);
+      return wdaLocalPort;
     } catch (error) {
       if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
-      if ((await readlink(marker)) !== hash) continue;
+      if ((await readlink(markerPath)) === hash) return wdaLocalPort;
     }
-    return {
-      wdaLocalPort,
-      mjpegServerPort: wdaLocalPort + 1,
-      derivedDataPath: join(root, "build", hash),
-    };
   }
   throw new Error("No available iPhone port slot.");
+}
+
+export async function allocateIosPorts(udid: string): Promise<IosPorts> {
+  const hash = udidHash(udid);
+  const root = env.iosCacheRoot();
+  const slotsDirectory = join(root, "ports");
+  await mkdir(slotsDirectory, { recursive: true });
+  const wdaLocalPort = await claimPersistentPortSlot(slotsDirectory, hash);
+  return {
+    wdaLocalPort,
+    mjpegServerPort: wdaLocalPort + 1,
+    derivedDataPath: join(root, "build", hash),
+  };
 }
 
 export async function buildIosCapabilities(udid: string, physical: boolean) {
@@ -380,20 +368,23 @@ async function request<T>(
   return reply.value;
 }
 
-function row(e: Element, focused?: string): UiControl {
-  if (!e[elementId] || !e.rect) {
+function row(element: Element, focused?: string): UiControl {
+  if (!element[elementId] || !element.rect) {
     throw new Error("Appium did not return native element attributes.");
   }
-  const value = e["attribute/value"] ?? "";
-  const label = e.label ?? "";
-  const text = isEditType(e.type) ? value || label : label || value;
+  const value = element["attribute/value"] ?? "";
+  const label = element.label ?? "";
+  const text = isEditType(element.type) ? value || label : label || value;
   return {
     text,
     desc: label !== text ? label : "",
-    id: e["attribute/name"] ?? "",
-    center: [Math.floor(e.rect.x + e.rect.width / 2), Math.floor(e.rect.y + e.rect.height / 2)],
-    clickable: e.enabled === true && e["attribute/hittable"] === true,
-    focused: e[elementId] === focused,
+    id: element["attribute/name"] ?? "",
+    center: [
+      Math.floor(element.rect.x + element.rect.width / 2),
+      Math.floor(element.rect.y + element.rect.height / 2),
+    ],
+    clickable: element.enabled === true && element["attribute/hittable"] === true,
+    focused: element[elementId] === focused,
   };
 }
 
@@ -407,62 +398,49 @@ function one<T>(found: T[]): T {
   return first;
 }
 
+function readPngDimensions(bytes: Uint8Array): { width: number; height: number } | undefined {
+  if (
+    bytes.length < 24 ||
+    !hasBytesAt(bytes, 0, PNG_SIGNATURE) ||
+    !hasBytesAt(bytes, 12, PNG_IHDR_TYPE)
+  ) {
+    return undefined;
+  }
+  const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+  const width = view.getUint32(16, false);
+  const height = view.getUint32(20, false);
+  return width > 0 && height > 0 ? { width, height } : undefined;
+}
+
+function readJpegDimensions(bytes: Uint8Array): { width: number; height: number } | undefined {
+  if (bytes.length < 4 || !hasBytesAt(bytes, 0, JPEG_SOI)) return undefined;
+  const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+  let offset = 2;
+  while (offset + 1 < bytes.length) {
+    if (bytes[offset] !== 0xff) return undefined;
+    while (offset < bytes.length && bytes[offset] === 0xff) offset++;
+    if (offset >= bytes.length) return undefined;
+    const marker = view.getUint8(offset++);
+    if (marker === 0xd9 || marker === 0xda) return undefined;
+    if (marker === 0x01 || (marker >= 0xd0 && marker <= 0xd7)) continue;
+    if (offset + 1 >= bytes.length) return undefined;
+    const segmentLength = view.getUint16(offset, false);
+    if (segmentLength < 2 || offset + segmentLength > bytes.length) return undefined;
+    if (isJpegSofMarker(marker)) {
+      if (segmentLength < 7) return undefined;
+      const height = view.getUint16(offset + 3, false);
+      const width = view.getUint16(offset + 5, false);
+      return width > 0 && height > 0 ? { width, height } : undefined;
+    }
+    offset += segmentLength;
+  }
+  return undefined;
+}
+
 export function readImageDimensions(
   bytes: Uint8Array,
 ): { width: number; height: number } | undefined {
-  // PNG: 8-byte signature + 4-byte length + "IHDR" + 4-byte width + 4-byte height
-  if (
-    bytes.length >= 24 &&
-    bytes[0] === 0x89 &&
-    bytes[1] === 0x50 &&
-    bytes[2] === 0x4e &&
-    bytes[3] === 0x47 &&
-    bytes[4] === 0x0d &&
-    bytes[5] === 0x0a &&
-    bytes[6] === 0x1a &&
-    bytes[7] === 0x0a &&
-    bytes[12] === 0x49 &&
-    bytes[13] === 0x48 &&
-    bytes[14] === 0x44 &&
-    bytes[15] === 0x52
-  ) {
-    const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
-    const width = view.getUint32(16, false);
-    const height = view.getUint32(20, false);
-    return width > 0 && height > 0 ? { width, height } : undefined;
-  }
-
-  // JPEG: SOI (FF D8) followed by marker segments until SOFn (FF C0..CF except C4/C8/CC)
-  if (bytes.length >= 4 && bytes[0] === 0xff && bytes[1] === 0xd8) {
-    const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
-    let i = 2;
-    while (i + 1 < bytes.length) {
-      if (bytes[i] !== 0xff) return undefined;
-      while (i < bytes.length && bytes[i] === 0xff) i++;
-      if (i >= bytes.length) return undefined;
-      const marker = view.getUint8(i++);
-      if (marker === 0xd9 || marker === 0xda) return undefined;
-      if (marker === 0x01 || (marker >= 0xd0 && marker <= 0xd7)) continue;
-      if (i + 1 >= bytes.length) return undefined;
-      const len = view.getUint16(i, false);
-      if (len < 2 || i + len > bytes.length) return undefined;
-      if (
-        marker >= 0xc0 &&
-        marker <= 0xcf &&
-        marker !== 0xc4 &&
-        marker !== 0xc8 &&
-        marker !== 0xcc
-      ) {
-        if (len < 7) return undefined;
-        const height = view.getUint16(i + 3, false);
-        const width = view.getUint16(i + 5, false);
-        return width > 0 && height > 0 ? { width, height } : undefined;
-      }
-      i += len;
-    }
-  }
-
-  return undefined;
+  return readPngDimensions(bytes) ?? readJpegDimensions(bytes);
 }
 
 type ScreenCache = {
@@ -474,7 +452,7 @@ type ScreenCache = {
 };
 
 function screenCachePath(udid: string): string {
-  return join(iosCacheRoot(), `screen-${udidHash(udid)}.json`);
+  return join(env.iosCacheRoot(), `screen-${udidHash(udid)}.json`);
 }
 
 async function readScreenCache(
@@ -501,9 +479,7 @@ async function readScreenCache(
     ) {
       return { width: parsed.width, height: parsed.height };
     }
-  } catch {
-    // Missing or unreadable cache falls back to /window/size.
-  }
+  } catch {}
   return undefined;
 }
 
@@ -517,11 +493,9 @@ async function writeScreenCache(udid: string, entry: ScreenCache): Promise<void>
     return;
   }
   try {
-    await mkdir(iosCacheRoot(), { recursive: true });
+    await mkdir(env.iosCacheRoot(), { recursive: true });
     await writeAtomic(screenCachePath(udid), Buffer.from(JSON.stringify(entry), "utf8"));
-  } catch {
-    // Cache persistence is best-effort.
-  }
+  } catch {}
 }
 
 async function saveJpeg(file: string, input: string | Uint8Array) {
@@ -530,8 +504,8 @@ async function saveJpeg(file: string, input: string | Uint8Array) {
   const folder = await mkdtemp(join(dirname(path), ".agent-phone-shot-"));
   try {
     const image = join(folder, "shot.jpg");
-    if (Buffer.from(bytes.subarray(0, 8)).toString("hex") === "89504e470d0a1a0a") {
-      // CoreSimulator can fall back to PNG even with WDA screenshotQuality set to JPEG.
+    if (hasBytesAt(bytes, 0, PNG_SIGNATURE)) {
+      // [NOTE] CoreSimulator can fall back to PNG even with WDA screenshotQuality set to JPEG.
       const png = join(folder, "source.png");
       await writeFile(png, bytes);
       const result = Bun.spawn(
@@ -545,7 +519,11 @@ async function saveJpeg(file: string, input: string | Uint8Array) {
     } else {
       await writeFile(image, bytes);
     }
-    if (bytes[0] !== 0xff || bytes[1] !== 0xd8 || bytes.at(-2) !== 0xff || bytes.at(-1) !== 0xd9) {
+    if (
+      bytes.length < 4 ||
+      !hasBytesAt(bytes, 0, JPEG_SOI) ||
+      !hasBytesAt(bytes, bytes.length - 2, JPEG_EOI)
+    ) {
       throw new Error("iPhone returned an invalid screenshot.");
     }
     await rename(image, path);
@@ -594,22 +572,12 @@ type AppiumSession = {
 
 type IosSession = DirectSession | AppiumSession;
 
-export { usbmuxSocketPath };
+function disconnectDirectTransport(client: WdaClient): void {
+  client.close();
+}
 
-export function shouldTryDirectWda(): boolean {
-  if (process.env.AGENT_PHONE_IOS_DIRECT === "0") return false;
-  if (process.env.AGENT_PHONE_IOS_DIRECT === "1") return true;
-  if (process.env.AGENT_PHONE_USBMUX_SOCKET?.trim() || process.env.AGENT_PHONE_WDA_SOCKET?.trim()) {
-    return true;
-  }
-  const rawAppium = process.env.AGENT_PHONE_APPIUM_URL?.trim();
-  if (rawAppium) {
-    const normalized = rawAppium.replace(/\/+$/, "");
-    if (normalized !== "http://127.0.0.1:4723" && normalized !== "http://localhost:4723") {
-      return false;
-    }
-  }
-  return true;
+async function deleteAppiumSession(endpoint: string): Promise<void> {
+  await request(endpoint, "DELETE");
 }
 
 export async function openMjpegSocket(
@@ -619,13 +587,13 @@ export async function openMjpegSocket(
   timeoutMs = 800,
 ): Promise<Socket> {
   const ports = mjpegServerPort === 9100 ? [9100] : [mjpegServerPort, 9100];
-  const socketPath = physical ? usbmuxSocketPath() : "";
+  const socketPath = physical ? env.usbmuxSocket() : "";
   let lastError: unknown;
   for (const port of ports) {
     try {
       return physical
-        ? await connectUsbPort(udid, port, socketPath, timeoutMs)
-        : await connectTcp("127.0.0.1", port, timeoutMs);
+        ? await usbmux.connectPort(udid, port, socketPath, timeoutMs)
+        : await usbmux.connectTcp("127.0.0.1", port, timeoutMs);
     } catch (error) {
       lastError = error;
     }
@@ -645,10 +613,10 @@ export class IPhone implements Phone {
   private async startDirect(): Promise<DirectSession> {
     let socket: Socket;
     if (this.physical) {
-      socket = await connectUsbPort(this.udid, 8100, usbmuxSocketPath(), 1000);
+      socket = await usbmux.connectPort(this.udid, 8100, env.usbmuxSocket(), 1000);
     } else {
       const { wdaLocalPort } = await allocateIosPorts(this.udid);
-      socket = await connectTcp("127.0.0.1", wdaLocalPort, 500);
+      socket = await usbmux.connectTcp("127.0.0.1", wdaLocalPort, 500);
     }
     const client = new WdaClient(socket);
     try {
@@ -711,22 +679,18 @@ export class IPhone implements Phone {
   }
 
   private async start(): Promise<IosSession> {
-    if (shouldTryDirectWda()) {
+    if (env.iosDirectEnabled()) {
       try {
         return await this.startDirect();
-      } catch {
-        // Direct WDA is not running yet; try auto-booting from a cached .xctestrun.
-      }
-      if (process.env.AGENT_PHONE_IOS_AUTOSTART !== "0") {
+      } catch {}
+      if (env.iosAutostartEnabled()) {
         try {
           const ports = await allocateIosPorts(this.udid);
-          const started = await ensureWdaRunning(this.udid, this.physical, ports);
+          const started = await wdaRunner.ensureRunning(this.udid, this.physical, ports);
           if (started) {
             return await this.startDirect();
           }
-        } catch {
-          // Fall back transparently to Appium when direct WDA auto-start is unavailable.
-        }
+        } catch {}
       }
     }
     return this.startAppium();
@@ -740,13 +704,12 @@ export class IPhone implements Phone {
     this.session = undefined;
     this.appiumSession = undefined;
     if (primary?.kind === "direct") {
-      // Leave the WDA session warm on-device for the next CLI call.
-      primary.client.close();
+      disconnectDirectTransport(primary.client);
     } else if (primary?.kind === "appium") {
-      await request(primary.endpoint, "DELETE");
+      await deleteAppiumSession(primary.endpoint);
     }
     if (fallback && (primary?.kind !== "appium" || primary.endpoint !== fallback.endpoint)) {
-      await request(fallback.endpoint, "DELETE");
+      await deleteAppiumSession(fallback.endpoint);
     }
   }
 
@@ -800,10 +763,11 @@ export class IPhone implements Phone {
 
   private async sourceControls(
     session: DirectSession,
-    on?: Selector,
+    selector?: Selector,
   ): Promise<ParsedControl[] | undefined> {
     if (session.sourceUnsupported) return undefined;
     try {
+      // [NOTE] iOS 18 WDA stalls on per-element visibility hit-testing unless excluded_attributes=visible is set.
       const reply = await session.client.request<unknown>(
         "GET",
         "/source?format=xml&excluded_attributes=visible",
@@ -822,7 +786,7 @@ export class IPhone implements Phone {
         session.sourceUnsupported = true;
         return undefined;
       }
-      return parsed.filter((control) => matchesSelector(control, on));
+      return parsed.filter((control) => matchesSelector(control, selector));
     } catch (error) {
       if (
         error instanceof WdaHttpError &&
@@ -839,15 +803,15 @@ export class IPhone implements Phone {
     }
   }
 
-  private async elementControls(session: IosSession, on?: Selector): Promise<Element[]> {
+  private async elementControls(session: IosSession, selector?: Selector): Promise<Element[]> {
     const quoted = (value: string) => `"${value.replaceAll("\\", "\\\\").replaceAll('"', '\\"')}"`;
     const terms: string[] = [];
     const includeVisible =
-      session.kind !== "direct" || (on?.id === undefined && on?.text === undefined);
+      session.kind !== "direct" || (selector?.id === undefined && selector?.text === undefined);
     if (includeVisible) terms.push("visible == 1");
-    if (on?.id !== undefined) terms.push(`name == ${quoted(on.id)}`);
-    if (on?.text !== undefined) {
-      const value = quoted(on.text);
+    if (selector?.id !== undefined) terms.push(`name == ${quoted(selector.id)}`);
+    if (selector?.text !== undefined) {
+      const value = quoted(selector.text);
       terms.push(`(label == ${value} OR value == ${value})`);
     }
     const predicate = terms.join(" AND ");
@@ -874,44 +838,47 @@ export class IPhone implements Phone {
         value: predicate,
       });
     }
-    return found.filter((e) => {
-      const control = row(e);
+    return found.filter((element) => {
+      const control = row(element);
       return (
-        e.rect.width > 0 &&
-        e.rect.height > 0 &&
-        (on?.id === undefined || control.id === on.id) &&
-        (on?.text === undefined || control.text === on.text || e.label === on.text)
+        element.rect.width > 0 &&
+        element.rect.height > 0 &&
+        (selector?.id === undefined || control.id === selector.id) &&
+        (selector?.text === undefined ||
+          control.text === selector.text ||
+          element.label === selector.text)
       );
     });
   }
 
   private async grabDirectScreenshotMjpeg(): Promise<Uint8Array | undefined> {
-    if (process.env.AGENT_PHONE_IOS_MJPEG === "0") return undefined;
+    if (!env.iosMjpegEnabled()) return undefined;
     try {
       const { mjpegServerPort } = await allocateIosPorts(this.udid);
       const socket = await openMjpegSocket(this.udid, this.physical, mjpegServerPort, 400);
-      const bytes = await grabMjpegFrame(socket, 800);
+      const bytes = await usbmux.grabMjpegFrame(socket, 800);
       if (
         bytes.length >= 4 &&
-        bytes[0] === 0xff &&
-        bytes[1] === 0xd8 &&
-        bytes.at(-2) === 0xff &&
-        bytes.at(-1) === 0xd9
+        hasBytesAt(bytes, 0, JPEG_SOI) &&
+        hasBytesAt(bytes, bytes.length - 2, JPEG_EOI)
       ) {
         return bytes;
       }
-    } catch {
-      // Fall back transparently to WDA GET /screenshot.
-    }
+    } catch {}
     return undefined;
   }
 
-  private async sendPointerActions(x: number, y: number, x2?: number, y2?: number): Promise<void> {
+  private async sendPointerActions(
+    startX: number,
+    startY: number,
+    endX?: number,
+    endY?: number,
+  ): Promise<void> {
     const actions = [
-      { type: "pointerMove", duration: 0, x, y },
+      { type: "pointerMove", duration: 0, x: startX, y: startY },
       { type: "pointerDown", button: 0 },
-      ...(x2 !== undefined && y2 !== undefined
-        ? [{ type: "pointerMove", duration: 300, x: x2, y: y2 }]
+      ...(endX !== undefined && endY !== undefined
+        ? [{ type: "pointerMove", duration: 300, x: endX, y: endY }]
         : []),
       { type: "pointerUp", button: 0 },
     ];
@@ -962,9 +929,9 @@ export class IPhone implements Phone {
           const encoded = (await session.client.request<string>("GET", "/screenshot")).value;
           rawBytes = Buffer.from(encoded, "base64");
         }
-        const dims = readImageDimensions(rawBytes);
-        const cached = dims
-          ? await readScreenCache(this.udid, session.sessionId, dims.width, dims.height)
+        const dimensions = readImageDimensions(rawBytes);
+        const cached = dimensions
+          ? await readScreenCache(this.udid, session.sessionId, dimensions.width, dimensions.height)
           : undefined;
         const points =
           cached ??
@@ -975,13 +942,13 @@ export class IPhone implements Phone {
             )
           ).value;
         const image = await saveJpeg(file, rawBytes);
-        if (!cached && dims) {
+        if (!cached && dimensions) {
           await writeScreenCache(this.udid, {
             sessionId: session.sessionId,
             width: points.width,
             height: points.height,
-            pixelWidth: dims.width,
-            pixelHeight: dims.height,
+            pixelWidth: dimensions.width,
+            pixelHeight: dimensions.height,
           });
         }
         return { ...image, points: { width: points.width, height: points.height } };
@@ -1019,7 +986,7 @@ export class IPhone implements Phone {
           if (command === "find") return toUiControl(one(parsed));
           return {
             elements: parsed
-              .filter((e) => e.text || e.desc || e.id || e.clickable)
+              .filter((control) => control.text || control.desc || control.id || control.clickable)
               .map(toUiControl),
           };
         }
@@ -1029,8 +996,8 @@ export class IPhone implements Phone {
       if (command === "find") return row(one(found), focused);
       return {
         elements: found
-          .map((e) => row(e, focused))
-          .filter((e) => e.text || e.desc || e.id || e.clickable),
+          .map((element) => row(element, focused))
+          .filter((control) => control.text || control.desc || control.id || control.clickable),
       };
     }
     if (command === "open") {
@@ -1060,6 +1027,7 @@ export class IPhone implements Phone {
       await beforeInput();
       if (session.kind === "direct") {
         if (resolved.kind === "button" && resolved.name === "home") {
+          // [NOTE] Face ID iPhones on iOS 18 reject /wda/pressButton { name: "home" }; /wda/homescreen works on all models.
           await session.client.request("POST", "/wda/homescreen", {});
         } else if (resolved.kind === "button") {
           await session.client.request("POST", `${session.prefix}/wda/pressButton`, {
@@ -1089,10 +1057,10 @@ export class IPhone implements Phone {
       if (!(await file.exists())) throw new Error("local_file_not_found");
       const data = await file.bytes();
       if (flags.scan && !this.physical) {
-        const devDir = await appleDeveloperDirectory();
+        const developerDirectory = await appleDevices.developerDirectory();
         await beforeInput();
         await exec("xcrun", ["simctl", "addmedia", this.udid, localPath], {
-          env: devDir ? { ...process.env, DEVELOPER_DIR: devDir } : process.env,
+          env: env.withDeveloperDir(developerDirectory),
           timeout: 60_000,
         });
       } else {
@@ -1122,13 +1090,16 @@ export class IPhone implements Phone {
       return { remote: remotePath, path, bytes: data.length };
     }
     if (command === "swipe" || (command === "tap" && !selector)) {
-      if (words.length !== (command === "swipe" ? 4 : 2) || words.some((w) => !/^\d+$/.test(w))) {
+      if (
+        words.length !== (command === "swipe" ? 4 : 2) ||
+        words.some((word) => !/^\d+$/.test(word))
+      ) {
         throw new Error("invalid_coordinates");
       }
-      const [x, y, x2, y2] = words.map(Number) as [number, number, number?, number?];
+      const [startX, startY, endX, endY] = words.map(Number) as [number, number, number?, number?];
       await this.ensureSession();
       await beforeInput();
-      await this.sendPointerActions(x, y, x2, y2);
+      await this.sendPointerActions(startX, startY, endX, endY);
       return null;
     }
     if (command === "tap") {

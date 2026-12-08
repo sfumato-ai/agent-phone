@@ -4,16 +4,8 @@ import { createServer as createHttpServer, type Server as HttpServer } from "nod
 import { createConnection, createServer, type Server, type Socket } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import {
-  connectTcp,
-  connectUsbPort,
-  encodeXmlPlist,
-  grabMjpegFrame,
-  listUsbDevices,
-  parseXmlPlist,
-  WdaClient,
-  WdaHttpError,
-} from "../src/usbmux";
+import * as usbmux from "../src/usbmux";
+import { WdaClient, WdaHttpError } from "../src/usbmux";
 
 function framePlist(xml: string, tag = 1): Buffer {
   const body = Buffer.from(xml, "utf8");
@@ -50,7 +42,7 @@ function startFakeUsbmuxd(
         const trailing = buf.subarray(total);
         buf = Buffer.alloc(0);
 
-        const req = parseXmlPlist(xml) as Record<string, unknown>;
+        const req = usbmux.parseXmlPlist(xml) as Record<string, unknown>;
         if (req.MessageType === "ListDevices") {
           const items = options.devices
             .map((d) =>
@@ -88,26 +80,32 @@ function startFakeUsbmuxd(
           if (options.connectError !== undefined) {
             client.write(
               framePlist(
-                encodeXmlPlist({ MessageType: "Result", Number: options.connectError }),
+                usbmux.encodeXmlPlist({ MessageType: "Result", Number: options.connectError }),
                 tag,
               ),
             );
             return;
           }
           if (!options.wdaPort) {
-            client.write(framePlist(encodeXmlPlist({ MessageType: "Result", Number: 3 }), tag));
+            client.write(
+              framePlist(usbmux.encodeXmlPlist({ MessageType: "Result", Number: 3 }), tag),
+            );
             return;
           }
           const upstream = createConnection({ host: "127.0.0.1", port: options.wdaPort }, () => {
             tunneled = true;
             client.off("data", onData);
-            client.write(framePlist(encodeXmlPlist({ MessageType: "Result", Number: 0 }), tag));
+            client.write(
+              framePlist(usbmux.encodeXmlPlist({ MessageType: "Result", Number: 0 }), tag),
+            );
             if (trailing.length > 0) upstream.write(trailing);
             client.pipe(upstream);
             upstream.pipe(client);
           });
           upstream.on("error", () => {
-            client.write(framePlist(encodeXmlPlist({ MessageType: "Result", Number: 3 }), tag));
+            client.write(
+              framePlist(usbmux.encodeXmlPlist({ MessageType: "Result", Number: 3 }), tag),
+            );
             client.end();
           });
           client.on("close", () => upstream.destroy());
@@ -138,12 +136,12 @@ describe("usbmux plist + tunnel + WdaClient", () => {
   });
 
   test("encodes and parses Apple XML plists with nested containers, booleans, and XML escaping", () => {
-    const encoded = encodeXmlPlist({
+    const encoded = usbmux.encodeXmlPlist({
       MessageType: "Connect",
       ClientVersionString: "agent&phone<1>",
       DeviceID: 42,
     });
-    expect(parseXmlPlist(encoded)).toEqual({
+    expect(usbmux.parseXmlPlist(encoded)).toEqual({
       MessageType: "Connect",
       ClientVersionString: "agent&phone<1>",
       DeviceID: 42,
@@ -163,14 +161,14 @@ describe("usbmux plist + tunnel + WdaClient", () => {
   </array>
 </dict>
 </plist>`;
-    expect(parseXmlPlist(complex)).toEqual({
+    expect(usbmux.parseXmlPlist(complex)).toEqual({
       FlagTrue: true,
       FlagFalse: false,
       Items: ["alpha", -7, { Nested: "ok" }],
     });
   });
 
-  test("listUsbDevices and connectUsbPort tunnel keep-alive HTTP/1.1 requests over Unix socket", async () => {
+  test("listDevices and connectPort tunnel keep-alive HTTP/1.1 requests over Unix socket", async () => {
     const dir = await mkdtemp(join(tmpdir(), "usbmux-test-"));
     dirs.push(dir);
     const sockPath = join(dir, "usbmuxd");
@@ -233,13 +231,13 @@ describe("usbmux plist + tunnel + WdaClient", () => {
     });
     servers.push(mux);
 
-    const devices = await listUsbDevices(sockPath);
+    const devices = await usbmux.listDevices(sockPath);
     expect(devices).toEqual([
       { deviceId: 7, udid: "00008110001234567890001E", connectionType: "USB" },
     ]);
 
     // Match hyphenated devicectl UDID against raw usbmuxd SerialNumber.
-    const sock = await connectUsbPort("00008110-001234567890001E", 8100, sockPath);
+    const sock = await usbmux.connectPort("00008110-001234567890001E", 8100, sockPath);
     sockets.push(sock);
     expect(connectReq).toMatchObject({
       MessageType: "Connect",
@@ -279,7 +277,7 @@ describe("usbmux plist + tunnel + WdaClient", () => {
     client.close();
   });
 
-  test("connectUsbPort reports missing devices and usbmux Connect failures", async () => {
+  test("connectPort reports missing devices and usbmux Connect failures", async () => {
     const dir = await mkdtemp(join(tmpdir(), "usbmux-err-"));
     dirs.push(dir);
     const sockPath = join(dir, "usbmuxd");
@@ -290,10 +288,10 @@ describe("usbmux plist + tunnel + WdaClient", () => {
     });
     servers.push(mux);
 
-    await expect(connectUsbPort("OTHER-UDID", 8100, sockPath)).rejects.toThrow(
+    await expect(usbmux.connectPort("OTHER-UDID", 8100, sockPath)).rejects.toThrow(
       "usbmux_device_not_found",
     );
-    await expect(connectUsbPort("KNOWN-UDID", 8100, sockPath)).rejects.toThrow(
+    await expect(usbmux.connectPort("KNOWN-UDID", 8100, sockPath)).rejects.toThrow(
       "usbmux_connect_failed: 3",
     );
   });
@@ -332,7 +330,7 @@ describe("usbmux plist + tunnel + WdaClient", () => {
     const addr = server.address();
     if (!addr || typeof addr === "string") throw new Error("unexpected address");
 
-    const sock = await connectTcp("127.0.0.1", addr.port, 1000);
+    const sock = await usbmux.connectTcp("127.0.0.1", addr.port, 1000);
     sockets.push(sock);
     const client = new WdaClient(sock);
 
@@ -390,10 +388,10 @@ describe("usbmux plist + tunnel + WdaClient", () => {
     const addr = server.address();
     if (!addr || typeof addr === "string") throw new Error("unexpected address");
 
-    const sock = await connectTcp("127.0.0.1", addr.port, 1000);
+    const sock = await usbmux.connectTcp("127.0.0.1", addr.port, 1000);
     sockets.push(sock);
 
-    const frame = await grabMjpegFrame(sock, 1000);
+    const frame = await usbmux.grabMjpegFrame(sock, 1000);
     expect(Buffer.from(frame)).toEqual(frame1);
     expect(requestText).toBe("GET / HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");
     expect(sock.destroyed).toBe(true);
@@ -408,7 +406,7 @@ describe("usbmux plist + tunnel + WdaClient", () => {
       servers.push(server);
       const addr = server.address();
       if (!addr || typeof addr === "string") throw new Error("unexpected address");
-      const sock = await connectTcp("127.0.0.1", addr.port, 1000);
+      const sock = await usbmux.connectTcp("127.0.0.1", addr.port, 1000);
       sockets.push(sock);
       return sock;
     };
@@ -416,7 +414,7 @@ describe("usbmux plist + tunnel + WdaClient", () => {
     const sock503 = await startRawServer((conn) => {
       conn.end("HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\n\r\n");
     });
-    await expect(grabMjpegFrame(sock503, 500)).rejects.toThrow("mjpeg_http_status: 503");
+    await expect(usbmux.grabMjpegFrame(sock503, 500)).rejects.toThrow("mjpeg_http_status: 503");
     expect(sock503.destroyed).toBe(true);
 
     const sockClosed = await startRawServer((conn) => {
@@ -427,13 +425,13 @@ describe("usbmux plist + tunnel + WdaClient", () => {
         ]),
       );
     });
-    await expect(grabMjpegFrame(sockClosed, 500)).rejects.toThrow("mjpeg_socket_closed");
+    await expect(usbmux.grabMjpegFrame(sockClosed, 500)).rejects.toThrow("mjpeg_socket_closed");
     expect(sockClosed.destroyed).toBe(true);
 
     const sockTimeout = await startRawServer((conn) => {
       conn.write("HTTP/1.1 200 OK\r\nContent-Type: multipart/x-mixed-replace\r\n\r\n");
     });
-    await expect(grabMjpegFrame(sockTimeout, 80)).rejects.toThrow("mjpeg_timeout");
+    await expect(usbmux.grabMjpegFrame(sockTimeout, 80)).rejects.toThrow("mjpeg_timeout");
     expect(sockTimeout.destroyed).toBe(true);
   });
 });

@@ -4,10 +4,10 @@ import { createServer as createHttpServer, type Server as HttpServer } from "nod
 import { createConnection, createServer, type Server, type Socket } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { allocateIosPorts } from "../src/ios";
+import * as ios from "../src/ios";
 import * as iosMirror from "../src/ios-mirror";
 import type { MirrorEvent } from "../src/types";
-import { encodeXmlPlist, parseXmlPlist } from "../src/usbmux";
+import * as usbmux from "../src/usbmux";
 
 const ELEMENT_ID_KEY = "element-6066-11e4-a52e-4f735466cecf";
 const PACKET_FLAG_KEY_FRAME = 1n << 62n;
@@ -124,7 +124,7 @@ test("createMjpegParser extracts JPEG frames split across arbitrary chunk bounda
 test("streams MJPEG frames, shares one hub, replays latest frame, translates all inputs, and deletes session on close", async () => {
   const udid = "SIM-MJPEG-0001";
   const serial = `ios-sim:${udid}`;
-  const { mjpegServerPort } = await allocateIosPorts(udid);
+  const { mjpegServerPort } = await ios.allocateIosPorts(udid);
 
   let activeElement: Record<string, unknown> | null = { [ELEMENT_ID_KEY]: "el-input" };
   startFakeAppium((call) => {
@@ -436,7 +436,7 @@ async function startMockUsbmuxMirror(
         const total = buf.readUInt32LE(0);
         if (buf.length < total) return;
         const tag = buf.readUInt32LE(12);
-        const req = parseXmlPlist(buf.subarray(16, total).toString("utf8")) as Record<
+        const req = usbmux.parseXmlPlist(buf.subarray(16, total).toString("utf8")) as Record<
           string,
           unknown
         >;
@@ -457,19 +457,25 @@ async function startMockUsbmuxMirror(
           connectPorts.push(devicePort);
           const targetPort = devicePort === 8100 ? wdaPort : mjpegRoutes?.[devicePort];
           if (!targetPort) {
-            client.write(framePlist(encodeXmlPlist({ MessageType: "Result", Number: 3 }), tag));
+            client.write(
+              framePlist(usbmux.encodeXmlPlist({ MessageType: "Result", Number: 3 }), tag),
+            );
             return;
           }
           const upstream = createConnection({ host: "127.0.0.1", port: targetPort }, () => {
             tunneled = true;
             client.off("data", onData);
-            client.write(framePlist(encodeXmlPlist({ MessageType: "Result", Number: 0 }), tag));
+            client.write(
+              framePlist(usbmux.encodeXmlPlist({ MessageType: "Result", Number: 0 }), tag),
+            );
             if (trailing.length > 0) upstream.write(trailing);
             client.pipe(upstream);
             upstream.pipe(client);
           });
           upstream.on("error", () => {
-            client.write(framePlist(encodeXmlPlist({ MessageType: "Result", Number: 3 }), tag));
+            client.write(
+              framePlist(usbmux.encodeXmlPlist({ MessageType: "Result", Number: 3 }), tag),
+            );
             client.end();
           });
           client.on("close", () => upstream.destroy());
@@ -494,7 +500,7 @@ async function startMockUsbmuxMirror(
 test("direct usbmuxd mirror streams MJPEG and delivers all inputs over WdaClient with zero Appium and warm session close", async () => {
   const udid = "00008110-0012345678900099";
   const serial = `ios:${udid}`;
-  const { mjpegServerPort } = await allocateIosPorts(udid);
+  const { mjpegServerPort } = await ios.allocateIosPorts(udid);
   const sockPath = join(cacheDir, "usbmuxd-mirror");
 
   // Explicitly ensure no Appium server is configured.

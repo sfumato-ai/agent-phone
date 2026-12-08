@@ -13,11 +13,10 @@ import {
   parseWdaSourceXml,
   readImageDimensions,
   resolveIosKey,
-  type UiControl,
   validateIosRemotePath,
-  type WdaSourceNode,
 } from "../src/ios";
-import { encodeXmlPlist, parseXmlPlist } from "../src/usbmux";
+import type { UiControl, WdaSourceNode } from "../src/types";
+import * as usbmux from "../src/usbmux";
 
 const key = "element-6066-11e4-a52e-4f735466cecf";
 const field = {
@@ -537,7 +536,7 @@ async function startMockUsbmuxWda(
         const total = buf.readUInt32LE(0);
         if (buf.length < total) return;
         const tag = buf.readUInt32LE(12);
-        const req = parseXmlPlist(buf.subarray(16, total).toString("utf8")) as Record<
+        const req = usbmux.parseXmlPlist(buf.subarray(16, total).toString("utf8")) as Record<
           string,
           unknown
         >;
@@ -558,19 +557,25 @@ async function startMockUsbmuxWda(
           connectPorts.push(devicePort);
           const targetPort = devicePort === 8100 ? wdaPort : options?.mjpegRoutes?.[devicePort];
           if (!targetPort) {
-            client.write(framePlist(encodeXmlPlist({ MessageType: "Result", Number: 3 }), tag));
+            client.write(
+              framePlist(usbmux.encodeXmlPlist({ MessageType: "Result", Number: 3 }), tag),
+            );
             return;
           }
           const upstream = createConnection({ host: "127.0.0.1", port: targetPort }, () => {
             tunneled = true;
             client.off("data", onData);
-            client.write(framePlist(encodeXmlPlist({ MessageType: "Result", Number: 0 }), tag));
+            client.write(
+              framePlist(usbmux.encodeXmlPlist({ MessageType: "Result", Number: 0 }), tag),
+            );
             if (trailing.length > 0) upstream.write(trailing);
             client.pipe(upstream);
             upstream.pipe(client);
           });
           upstream.on("error", () => {
-            client.write(framePlist(encodeXmlPlist({ MessageType: "Result", Number: 3 }), tag));
+            client.write(
+              framePlist(usbmux.encodeXmlPlist({ MessageType: "Result", Number: 3 }), tag),
+            );
             client.end();
           });
           client.on("close", () => upstream.destroy());

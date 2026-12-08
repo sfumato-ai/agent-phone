@@ -1,5 +1,6 @@
 import { createConnection, type Socket } from "node:net";
 import { SaxesParser } from "saxes";
+import type { UsbmuxDevice, WdaResponse } from "./types";
 
 const USBMUX_VERSION_PLIST = 1;
 const USBMUX_MSG_PLIST = 8;
@@ -7,12 +8,6 @@ const USBMUX_HEADER_LEN = 16;
 const MAX_PLIST_FRAME_BYTES = 4 * 1024 * 1024;
 
 let nextTag = 1;
-
-export type UsbmuxDevice = {
-  deviceId: number;
-  udid: string;
-  connectionType: string;
-};
 
 export class WdaHttpError extends Error {
   constructor(
@@ -24,12 +19,6 @@ export class WdaHttpError extends Error {
   }
 }
 
-export type WdaResponse<T> = {
-  status: number;
-  sessionId?: string;
-  value: T;
-};
-
 function escapeXml(text: string): string {
   return text
     .replaceAll("&", "&amp;")
@@ -39,9 +28,9 @@ function escapeXml(text: string): string {
     .replaceAll("'", "&apos;");
 }
 
-export function encodeXmlPlist(obj: Record<string, string | number>): string {
+export function encodeXmlPlist(fields: Record<string, string | number>): string {
   const entries: string[] = [];
-  for (const [key, value] of Object.entries(obj)) {
+  for (const [key, value] of Object.entries(fields)) {
     entries.push(`<key>${escapeXml(key)}</key>`);
     if (typeof value === "number") {
       entries.push(`<integer>${Math.trunc(value)}</integer>`);
@@ -57,8 +46,8 @@ export function encodeXmlPlist(obj: Record<string, string | number>): string {
 }
 
 type PlistContainer =
-  | { kind: "dict"; obj: Record<string, unknown>; currentKey?: string }
-  | { kind: "array"; arr: unknown[] };
+  | { kind: "dict"; record: Record<string, unknown>; currentKey?: string }
+  | { kind: "array"; items: unknown[] };
 
 export function parseXmlPlist(xml: string): unknown {
   const parser = new SaxesParser();
@@ -72,24 +61,24 @@ export function parseXmlPlist(xml: string): unknown {
     if (!top) {
       root = value;
     } else if (top.kind === "array") {
-      top.arr.push(value);
+      top.items.push(value);
     } else if (top.currentKey !== undefined) {
-      top.obj[top.currentKey] = value;
+      top.record[top.currentKey] = value;
       top.currentKey = undefined;
     }
   };
 
-  parser.on("error", (err) => {
-    throw err;
+  parser.on("error", (error) => {
+    throw error;
   });
 
   parser.on("opentag", (tag) => {
     switch (tag.name) {
       case "dict":
-        stack.push({ kind: "dict", obj: {} });
+        stack.push({ kind: "dict", record: {} });
         break;
       case "array":
-        stack.push({ kind: "array", arr: [] });
+        stack.push({ kind: "array", items: [] });
         break;
       case "key":
       case "string":
@@ -110,12 +99,12 @@ export function parseXmlPlist(xml: string): unknown {
     switch (tag.name) {
       case "dict": {
         const frame = stack.pop();
-        if (frame?.kind === "dict") attach(frame.obj);
+        if (frame?.kind === "dict") attach(frame.record);
         break;
       }
       case "array": {
         const frame = stack.pop();
-        if (frame?.kind === "array") attach(frame.arr);
+        if (frame?.kind === "array") attach(frame.items);
         break;
       }
       case "key": {
@@ -158,8 +147,8 @@ export function parseXmlPlist(xml: string): unknown {
   return root;
 }
 
-function encodePlistFrame(obj: Record<string, string | number>, tag: number): Buffer {
-  const payload = Buffer.from(encodeXmlPlist(obj), "utf8");
+function encodePlistFrame(fields: Record<string, string | number>, tag: number): Buffer {
+  const payload = Buffer.from(encodeXmlPlist(fields), "utf8");
   const header = Buffer.allocUnsafe(USBMUX_HEADER_LEN);
   header.writeUInt32LE(USBMUX_HEADER_LEN + payload.length, 0);
   header.writeUInt32LE(USBMUX_VERSION_PLIST, 4);
@@ -176,8 +165,8 @@ function normalizeUdid(udid: string): string {
   return udid.replaceAll("-", "").toLowerCase();
 }
 
-export function sameUdid(a: string, b: string): boolean {
-  return a === b || normalizeUdid(a) === normalizeUdid(b);
+export function sameUdid(first: string, second: string): boolean {
+  return first === second || normalizeUdid(first) === normalizeUdid(second);
 }
 
 function connectSocket(
@@ -195,12 +184,12 @@ function connectSocket(
       socket.off("close", onClose);
     };
 
-    const fail = (err: Error) => {
+    const fail = (error: Error) => {
       if (settled) return;
       settled = true;
       cleanup();
       socket.destroy();
-      reject(err);
+      reject(error);
     };
 
     const onConnect = () => {
@@ -210,7 +199,7 @@ function connectSocket(
       resolve(socket);
     };
 
-    const onError = (err: Error) => fail(err);
+    const onError = (error: Error) => fail(error);
     const onClose = () => fail(new Error("socket_closed_before_connect"));
 
     const timer = setTimeout(() => fail(new Error("socket_connect_timeout")), timeoutMs);
@@ -235,7 +224,7 @@ function sendPlistRequest(
 
   return new Promise((resolve, reject) => {
     let settled = false;
-    let buf: Buffer = Buffer.alloc(0);
+    let buffer: Buffer = Buffer.alloc(0);
 
     const cleanup = () => {
       clearTimeout(timer);
@@ -244,26 +233,26 @@ function sendPlistRequest(
       socket.off("close", onClose);
     };
 
-    const fail = (err: Error) => {
+    const fail = (error: Error) => {
       if (settled) return;
       settled = true;
       cleanup();
-      reject(err);
+      reject(error);
     };
 
     const onData = (chunk: Buffer) => {
-      buf = buf.length ? Buffer.concat([buf, chunk]) : chunk;
-      if (buf.length < USBMUX_HEADER_LEN) return;
+      buffer = buffer.length ? Buffer.concat([buffer, chunk]) : chunk;
+      if (buffer.length < USBMUX_HEADER_LEN) return;
 
-      const totalLength = buf.readUInt32LE(0);
+      const totalLength = buffer.readUInt32LE(0);
       if (totalLength < USBMUX_HEADER_LEN || totalLength > MAX_PLIST_FRAME_BYTES) {
         fail(new Error(`usbmux_invalid_frame_length: ${totalLength}`));
         return;
       }
-      if (buf.length < totalLength) return;
+      if (buffer.length < totalLength) return;
 
-      const xml = buf.subarray(USBMUX_HEADER_LEN, totalLength).toString("utf8");
-      const trailing = buf.subarray(totalLength);
+      const xml = buffer.subarray(USBMUX_HEADER_LEN, totalLength).toString("utf8");
+      const trailing = buffer.subarray(totalLength);
       settled = true;
       cleanup();
       if (trailing.length > 0) {
@@ -276,12 +265,12 @@ function sendPlistRequest(
           return;
         }
         resolve(parsed as Record<string, unknown>);
-      } catch (err) {
-        reject(err instanceof Error ? err : new Error(String(err)));
+      } catch (error) {
+        reject(error instanceof Error ? error : new Error(String(error)));
       }
     };
 
-    const onError = (err: Error) => fail(err);
+    const onError = (error: Error) => fail(error);
     const onClose = () => fail(new Error("usbmux_socket_closed"));
     const timer = setTimeout(() => fail(new Error("usbmux_timeout")), timeoutMs);
 
@@ -292,15 +281,7 @@ function sendPlistRequest(
   });
 }
 
-export function usbmuxSocketPath(): string {
-  return (
-    process.env.AGENT_PHONE_USBMUX_SOCKET?.trim() ||
-    process.env.AGENT_PHONE_WDA_SOCKET?.trim() ||
-    "/var/run/usbmuxd"
-  );
-}
-
-export async function listUsbDevices(
+export async function listDevices(
   socketPath = "/var/run/usbmuxd",
   timeoutMs = 2000,
 ): Promise<UsbmuxDevice[]> {
@@ -320,18 +301,20 @@ export async function listUsbDevices(
     for (const item of rawList) {
       if (!item || typeof item !== "object") continue;
       const entry = item as Record<string, unknown>;
-      const props =
+      const properties =
         entry.Properties && typeof entry.Properties === "object"
           ? (entry.Properties as Record<string, unknown>)
           : entry;
       const deviceId =
         typeof entry.DeviceID === "number"
           ? entry.DeviceID
-          : typeof props.DeviceID === "number"
-            ? props.DeviceID
+          : typeof properties.DeviceID === "number"
+            ? properties.DeviceID
             : undefined;
-      const udid = typeof props.SerialNumber === "string" ? props.SerialNumber : undefined;
-      const connectionType = typeof props.ConnectionType === "string" ? props.ConnectionType : "";
+      const udid =
+        typeof properties.SerialNumber === "string" ? properties.SerialNumber : undefined;
+      const connectionType =
+        typeof properties.ConnectionType === "string" ? properties.ConnectionType : "";
       if (deviceId === undefined || !udid) continue;
       if (connectionType && connectionType !== "USB") continue;
       devices.push({
@@ -346,15 +329,16 @@ export async function listUsbDevices(
   }
 }
 
-export async function connectUsbPort(
+export async function connectPort(
   udid: string,
   devicePort: number,
   socketPath = "/var/run/usbmuxd",
   timeoutMs = 2000,
 ): Promise<Socket> {
-  const devices = await listUsbDevices(socketPath, timeoutMs);
+  const devices = await listDevices(socketPath, timeoutMs);
   const device =
-    devices.find((d) => d.udid === udid) ?? devices.find((d) => sameUdid(d.udid, udid));
+    devices.find((candidate) => candidate.udid === udid) ??
+    devices.find((candidate) => sameUdid(candidate.udid, udid));
   if (!device) {
     throw new Error("usbmux_device_not_found");
   }
@@ -376,9 +360,9 @@ export async function connectUsbPort(
       throw new Error(`usbmux_connect_failed: ${String(reply.Number)}`);
     }
     return socket;
-  } catch (err) {
+  } catch (error) {
     socket.destroy();
-    throw err;
+    throw error;
   }
 }
 
@@ -396,7 +380,7 @@ export function grabMjpegFrame(socket: Socket, timeoutMs = 1500): Promise<Uint8A
     let headersParsed = false;
     let hasSoi = false;
     let scanOffset = 2;
-    let buf: Buffer = Buffer.alloc(0);
+    let buffer: Buffer = Buffer.alloc(0);
 
     const cleanup = () => {
       clearTimeout(timer);
@@ -407,11 +391,11 @@ export function grabMjpegFrame(socket: Socket, timeoutMs = 1500): Promise<Uint8A
       socket.destroy();
     };
 
-    const fail = (err: Error) => {
+    const fail = (error: Error) => {
       if (settled) return;
       settled = true;
       cleanup();
-      reject(err);
+      reject(error);
     };
 
     const succeed = (frame: Uint8Array) => {
@@ -423,16 +407,16 @@ export function grabMjpegFrame(socket: Socket, timeoutMs = 1500): Promise<Uint8A
 
     const onData = (chunk: Buffer) => {
       if (settled || chunk.length === 0) return;
-      buf = buf.length ? Buffer.concat([buf, chunk]) : chunk;
-      if (buf.length > MAX_MJPEG_FRAME_BYTES) {
+      buffer = buffer.length ? Buffer.concat([buffer, chunk]) : chunk;
+      if (buffer.length > MAX_MJPEG_FRAME_BYTES) {
         fail(new Error("mjpeg_buffer_overflow"));
         return;
       }
 
       if (!headersParsed) {
-        const headerEnd = buf.indexOf(HEADER_END);
+        const headerEnd = buffer.indexOf(HEADER_END);
         if (headerEnd === -1) return;
-        const rawHeaders = buf.subarray(0, headerEnd).toString("latin1");
+        const rawHeaders = buffer.subarray(0, headerEnd).toString("latin1");
         const statusLine = rawHeaders.split("\r\n")[0] ?? "";
         const statusMatch = /^HTTP\/\d+\.\d+\s+(\d{3})/.exec(statusLine);
         if (!statusMatch?.[1]) {
@@ -445,30 +429,32 @@ export function grabMjpegFrame(socket: Socket, timeoutMs = 1500): Promise<Uint8A
           return;
         }
         headersParsed = true;
-        buf = buf.subarray(headerEnd + HEADER_END.length);
+        buffer = buffer.subarray(headerEnd + HEADER_END.length);
       }
 
       if (!hasSoi) {
-        const soi = buf.indexOf(JPEG_SOI);
+        const soi = buffer.indexOf(JPEG_SOI);
         if (soi === -1) {
-          buf =
-            buf.length > 0 && buf[buf.length - 1] === 0xff ? Buffer.from([0xff]) : Buffer.alloc(0);
+          buffer =
+            buffer.length > 0 && buffer[buffer.length - 1] === 0xff
+              ? Buffer.from([0xff])
+              : Buffer.alloc(0);
           return;
         }
-        buf = buf.subarray(soi);
+        buffer = buffer.subarray(soi);
         hasSoi = true;
         scanOffset = 2;
       }
 
-      const eoi = buf.indexOf(JPEG_EOI, scanOffset);
+      const eoi = buffer.indexOf(JPEG_EOI, scanOffset);
       if (eoi !== -1) {
-        succeed(new Uint8Array(buf.subarray(0, eoi + 2)));
+        succeed(new Uint8Array(buffer.subarray(0, eoi + 2)));
         return;
       }
-      scanOffset = Math.max(2, buf.length - 1);
+      scanOffset = Math.max(2, buffer.length - 1);
     };
 
-    const onError = (err: Error) => fail(err);
+    const onError = (error: Error) => fail(error);
     const onEnd = () => fail(new Error("mjpeg_socket_closed"));
     const onClose = () => fail(new Error("mjpeg_socket_closed"));
     const timer = setTimeout(() => fail(new Error("mjpeg_timeout")), timeoutMs);
@@ -485,32 +471,32 @@ export class WdaClient {
   private buffer: Buffer = Buffer.alloc(0);
   private closed = false;
   private closeError?: Error;
-  private waiter?: { resolve: () => void; reject: (err: Error) => void };
+  private waiter?: { resolve: () => void; reject: (error: Error) => void };
   private tail: Promise<void> = Promise.resolve();
 
   constructor(private readonly socket: Socket) {
     socket.setNoDelay(true);
     socket.on("data", (chunk: Buffer) => {
       this.buffer = this.buffer.length ? Buffer.concat([this.buffer, chunk]) : chunk;
-      const w = this.waiter;
+      const waiter = this.waiter;
       this.waiter = undefined;
-      w?.resolve();
+      waiter?.resolve();
     });
-    socket.on("error", (err: Error) => {
-      this.markClosed(err);
+    socket.on("error", (error: Error) => {
+      this.markClosed(error);
     });
     socket.on("close", () => {
       this.markClosed(new Error("wda_socket_closed"));
     });
   }
 
-  private markClosed(err: Error): void {
+  private markClosed(error: Error): void {
     if (this.closed) return;
     this.closed = true;
-    this.closeError = err;
-    const w = this.waiter;
+    this.closeError = error;
+    const waiter = this.waiter;
     this.waiter = undefined;
-    w?.reject(err);
+    waiter?.reject(error);
   }
 
   close(): void {
@@ -538,9 +524,9 @@ export class WdaClient {
           clearTimeout(timer);
           resolve();
         },
-        reject: (err: Error) => {
+        reject: (error: Error) => {
           clearTimeout(timer);
-          reject(err);
+          reject(error);
         },
       };
     });
@@ -554,10 +540,10 @@ export class WdaClient {
 
   private async readUntil(delimiter: Buffer, deadline: number): Promise<Buffer> {
     while (true) {
-      const idx = this.buffer.indexOf(delimiter);
-      if (idx !== -1) {
-        const result = this.buffer.subarray(0, idx);
-        const next = idx + delimiter.length;
+      const index = this.buffer.indexOf(delimiter);
+      if (index !== -1) {
+        const result = this.buffer.subarray(0, index);
+        const next = index + delimiter.length;
         this.buffer = next >= this.buffer.length ? Buffer.alloc(0) : this.buffer.subarray(next);
         return result;
       }
@@ -582,7 +568,6 @@ export class WdaClient {
         throw new Error(`wda_invalid_chunk_size: ${line}`);
       }
       if (size === 0) {
-        // Consume empty trailer ("\r\n") or trailer headers terminated by "\r\n\r\n".
         while (this.buffer.length < 2) {
           await this.waitForData(deadline);
         }
@@ -602,9 +587,9 @@ export class WdaClient {
     while (!this.closed) {
       try {
         await this.waitForData(deadline);
-      } catch (err) {
+      } catch (error) {
         if (this.closed) break;
-        throw err;
+        throw error;
       }
     }
     const result = this.buffer;
@@ -662,37 +647,37 @@ export class WdaClient {
 
       const transferEncoding = headers["transfer-encoding"]?.toLowerCase() ?? "";
       const connection = headers.connection?.toLowerCase() ?? "";
-      let bodyBuf: Buffer;
+      let bodyBuffer: Buffer;
 
       if (transferEncoding.includes("chunked")) {
-        bodyBuf = await this.readChunkedBody(deadline);
+        bodyBuffer = await this.readChunkedBody(deadline);
       } else if (headers["content-length"] !== undefined) {
         const contentLength = Number.parseInt(headers["content-length"], 10);
         if (!Number.isFinite(contentLength) || contentLength < 0) {
           throw new Error(`wda_invalid_content_length: ${headers["content-length"]}`);
         }
-        bodyBuf =
+        bodyBuffer =
           contentLength > 0 ? await this.readExact(contentLength, deadline) : Buffer.alloc(0);
       } else if (status === 204 || status === 304) {
-        bodyBuf = Buffer.alloc(0);
+        bodyBuffer = Buffer.alloc(0);
       } else if (connection.includes("close")) {
-        bodyBuf = await this.readUntilClose(deadline);
+        bodyBuffer = await this.readUntilClose(deadline);
       } else {
-        bodyBuf = Buffer.alloc(0);
+        bodyBuffer = Buffer.alloc(0);
       }
 
       if (connection.includes("close")) {
         this.close();
       }
 
-      if (bodyBuf.length === 0) {
+      if (bodyBuffer.length === 0) {
         if (status >= 400) {
           throw new WdaHttpError("wda_error", `WDA HTTP ${status}`, status);
         }
         return { status, value: null as T };
       }
 
-      const text = bodyBuf.toString("utf8");
+      const text = bodyBuffer.toString("utf8");
       if (status >= 400) {
         let code = "wda_error";
         let message = text.split("\n")[0]?.trim() || `WDA HTTP ${status}`;
@@ -702,9 +687,7 @@ export class WdaClient {
           };
           if (parsed.value?.error) code = parsed.value.error;
           if (parsed.value?.message) message = parsed.value.message.split("\n")[0] || message;
-        } catch {
-          // Keep plain-text HTTP error message.
-        }
+        } catch {}
         throw new WdaHttpError(code, message, status);
       }
 
@@ -719,12 +702,11 @@ export class WdaClient {
           typeof parsed.sessionId === "string" && parsed.sessionId ? parsed.sessionId : undefined,
         value: parsed.value as T,
       };
-    } catch (err) {
-      if (!(err instanceof WdaHttpError)) {
-        // Destroy socket on transport/framing/timeout error to avoid stream desynchronization.
+    } catch (error) {
+      if (!(error instanceof WdaHttpError)) {
         this.close();
       }
-      throw err;
+      throw error;
     }
   }
 

@@ -89,3 +89,47 @@ export function iosSigningConfig(): {
     ...(updatedWDABundleId ? { updatedWDABundleId } : {}),
   };
 }
+
+export function developerDir(): string | undefined {
+  return process.env.DEVELOPER_DIR;
+}
+
+export function usbmuxSocket(): string {
+  return (
+    process.env.AGENT_PHONE_USBMUX_SOCKET?.trim() ||
+    process.env.AGENT_PHONE_WDA_SOCKET?.trim() ||
+    "/var/run/usbmuxd"
+  );
+}
+
+export function iosDirectEnabled(): boolean {
+  if (process.env.AGENT_PHONE_IOS_DIRECT === "0") return false;
+  if (process.env.AGENT_PHONE_IOS_DIRECT === "1") return true;
+  if (process.env.AGENT_PHONE_USBMUX_SOCKET?.trim() || process.env.AGENT_PHONE_WDA_SOCKET?.trim()) {
+    return true;
+  }
+  const rawAppium = process.env.AGENT_PHONE_APPIUM_URL?.trim();
+  if (rawAppium) {
+    const normalized = rawAppium.replace(/\/+$/, "");
+    if (normalized !== "http://127.0.0.1:4723" && normalized !== "http://localhost:4723") {
+      return false;
+    }
+  }
+  return true;
+}
+
+export function iosMjpegEnabled(): boolean {
+  return process.env.AGENT_PHONE_IOS_MJPEG !== "0";
+}
+
+export function iosAutostartEnabled(): boolean {
+  return process.env.AGENT_PHONE_IOS_AUTOSTART !== "0";
+}
+
+export function iosCacheRoot(): string {
+  return join(process.env.XDG_CACHE_HOME || join(homedir(), ".cache"), "agent-phone", "ios");
+}
+
+export function withDeveloperDir(dir?: string): NodeJS.ProcessEnv {
+  return dir ? { ...process.env, DEVELOPER_DIR: dir } : process.env;
+}

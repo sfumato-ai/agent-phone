@@ -60,7 +60,7 @@ function showToast(text) {
 const ANDROID_ONLY_HW_KEYS = new Set(["APP_SWITCH"]);
 
 function activePhones() {
-  return [...state.phones.values()].filter((p) => p.state === "device");
+  return [...state.phones.values()].filter((phone) => phone.state === "device");
 }
 
 function phoneTitle(phone) {
@@ -82,7 +82,7 @@ function phoneMeta(phone) {
 }
 
 function getPhoneStatus(phone) {
-  if (!phone || phone.state !== "device") {
+  if (phone?.state !== "device") {
     return { kind: "offline", canDrive: false, canTake: false, label: phone?.state ?? "offline" };
   }
   if (!phone.lease) {
@@ -106,13 +106,13 @@ function sendWs(payload) {
 }
 
 async function takeLease(serial) {
-  const res = await fetch(`/api/phones/${encodeURIComponent(serial)}/lease`, {
+  const response = await fetch(`/api/phones/${encodeURIComponent(serial)}/lease`, {
     method: "POST",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify({ task: "live watch" }),
   });
-  if (!res.ok) {
-    const body = await res.json().catch(() => ({}));
+  if (!response.ok) {
+    const body = await response.json().catch(() => ({}));
     showToast(body.error || "Cannot take control");
     return false;
   }
@@ -121,9 +121,11 @@ async function takeLease(serial) {
 }
 
 async function releaseLease(serial) {
-  const res = await fetch(`/api/phones/${encodeURIComponent(serial)}/lease`, { method: "DELETE" });
-  if (!res.ok && res.status !== 204) {
-    const body = await res.json().catch(() => ({}));
+  const response = await fetch(`/api/phones/${encodeURIComponent(serial)}/lease`, {
+    method: "DELETE",
+  });
+  if (!response.ok && response.status !== 204) {
+    const body = await response.json().catch(() => ({}));
     showToast(body.error || "Cannot release");
     return;
   }
@@ -140,9 +142,9 @@ const input = createInputController({
 });
 
 function ensureDecoder(serial) {
-  let dec = state.decoders.get(serial);
-  if (!dec) {
-    dec = new PhoneDecoder(serial, (_serial, info) => {
+  let decoder = state.decoders.get(serial);
+  if (!decoder) {
+    decoder = new PhoneDecoder(serial, (_serial, info) => {
       if (
         state.view.mode === "focus" &&
         state.view.serial === serial &&
@@ -152,9 +154,9 @@ function ensureDecoder(serial) {
         dom.bezelScreen.style.aspectRatio = `${info.width} / ${info.height}`;
       }
       if (info.hasFrame) {
-        const prev = state.videoStates.get(serial) ?? {};
+        const previous = state.videoStates.get(serial) ?? {};
         state.videoStates.set(serial, {
-          ...prev,
+          ...previous,
           phase: "streaming",
           width: info.width,
           height: info.height,
@@ -162,9 +164,9 @@ function ensureDecoder(serial) {
         renderOverlays(serial);
       }
     });
-    state.decoders.set(serial, dec);
+    state.decoders.set(serial, decoder);
   }
-  return dec;
+  return decoder;
 }
 
 function syncWatches() {
@@ -197,11 +199,15 @@ function syncWatches() {
 
 function renderOverlays(serial) {
   const phone = state.phones.get(serial);
-  const vs = state.videoStates.get(serial) ?? { phase: "connecting" };
+  const videoState = state.videoStates.get(serial) ?? { phase: "connecting" };
   const offline = Boolean(phone && phone.state !== "device");
-  const title = offline ? phone.state : vs.phase === "error" ? "Stream error" : "Connecting";
-  const detail = offline ? "" : (vs.message ?? "");
-  const hidden = !offline && vs.phase === "streaming";
+  const title = offline
+    ? phone.state
+    : videoState.phase === "error"
+      ? "Stream error"
+      : "Connecting";
+  const detail = offline ? "" : (videoState.message ?? "");
+  const hidden = !offline && videoState.phase === "streaming";
   const card = state.cards.get(serial);
   if (card) {
     card.overlay.hidden = hidden;
@@ -218,19 +224,19 @@ function renderOverlays(serial) {
 function renderWall() {
   const list = activePhones();
   dom.wallEmpty.hidden = list.length > 0;
-  const present = new Set(list.map((p) => p.serial));
+  const present = new Set(list.map((phone) => phone.serial));
   for (const [serial, card] of [...state.cards.entries()]) {
     if (!present.has(serial)) {
-      card.el.remove();
+      card.element.remove();
       state.cards.delete(serial);
     }
   }
   for (const phone of list) {
     let card = state.cards.get(phone.serial);
     if (!card) {
-      const el = document.createElement("article");
-      el.className = "phone-card";
-      el.innerHTML = `
+      const cardElement = document.createElement("article");
+      cardElement.className = "phone-card";
+      cardElement.innerHTML = `
         <div class="card-head">
           <h3 class="card-name mono"></h3>
           <div class="card-sub mono"></div>
@@ -246,24 +252,24 @@ function renderWall() {
           <div class="card-lease mono"></div>
         </div>
       `;
-      el.addEventListener("click", () => {
+      cardElement.addEventListener("click", () => {
         location.hash = `#phone/${encodeURIComponent(phone.serial)}`;
       });
-      dom.wallGrid.appendChild(el);
+      dom.wallGrid.appendChild(cardElement);
       card = {
-        el,
-        name: el.querySelector(".card-name"),
-        sub: el.querySelector(".card-sub"),
-        canvas: el.querySelector(".phone-canvas"),
-        overlay: el.querySelector(".stream-overlay"),
-        overlayTitle: el.querySelector(".overlay-badge"),
-        overlayDetail: el.querySelector(".overlay-detail"),
-        lease: el.querySelector(".card-lease"),
+        element: cardElement,
+        name: cardElement.querySelector(".card-name"),
+        sub: cardElement.querySelector(".card-sub"),
+        canvas: cardElement.querySelector(".phone-canvas"),
+        overlay: cardElement.querySelector(".stream-overlay"),
+        overlayTitle: cardElement.querySelector(".overlay-badge"),
+        overlayDetail: cardElement.querySelector(".overlay-detail"),
+        lease: cardElement.querySelector(".card-lease"),
       };
       state.cards.set(phone.serial, card);
     }
     const status = getPhoneStatus(phone);
-    card.el.dataset.state = status.kind;
+    card.element.dataset.state = status.kind;
     card.name.textContent = phoneTitle(phone);
     card.sub.textContent = phoneMeta(phone);
     card.lease.textContent = status.label;
@@ -278,16 +284,16 @@ function renderFocus() {
   const tabs = activePhones();
   if (phone && phone.state !== "device") tabs.push(phone);
   dom.switcher.replaceChildren();
-  for (const p of tabs) {
-    const btn = document.createElement("button");
-    btn.type = "button";
-    btn.className = "switch-tab";
-    btn.setAttribute("aria-selected", String(p.serial === serial));
-    btn.textContent = phoneTitle(p);
-    btn.addEventListener("click", () => {
-      location.hash = `#phone/${encodeURIComponent(p.serial)}`;
+  for (const tabPhone of tabs) {
+    const button = document.createElement("button");
+    button.type = "button";
+    button.className = "switch-tab";
+    button.setAttribute("aria-selected", String(tabPhone.serial === serial));
+    button.textContent = phoneTitle(tabPhone);
+    button.addEventListener("click", () => {
+      location.hash = `#phone/${encodeURIComponent(tabPhone.serial)}`;
     });
-    dom.switcher.appendChild(btn);
+    dom.switcher.appendChild(button);
   }
 
   if (!phone) {
@@ -315,8 +321,8 @@ function renderFocus() {
   dom.takeBtn.disabled = !status.canTake;
   dom.releaseBtn.hidden = status.kind !== "controlling";
   const isIos = phone.platform === "ios";
-  for (const btn of dom.hwBar.querySelectorAll(".hw-btn")) {
-    btn.disabled = !status.canDrive || (isIos && ANDROID_ONLY_HW_KEYS.has(btn.dataset.hwKey));
+  for (const button of dom.hwBar.querySelectorAll(".hw-btn")) {
+    button.disabled = !status.canDrive || (isIos && ANDROID_ONLY_HW_KEYS.has(button.dataset.hwKey));
   }
 
   if (state.attachedFocusSerial !== serial) {
@@ -333,24 +339,24 @@ function renderFocus() {
 async function refreshHistory() {
   if (state.view.mode !== "focus" || !state.view.serial) return;
   try {
-    const res = await fetch(`/api/phones/${encodeURIComponent(state.view.serial)}/history`);
-    if (!res.ok) return;
-    const data = await res.json();
+    const response = await fetch(`/api/phones/${encodeURIComponent(state.view.serial)}/history`);
+    if (!response.ok) return;
+    const data = await response.json();
     const events = Array.isArray(data.events) ? data.events.slice(0, 30) : [];
     dom.historyCount.textContent = String(events.length);
-    const rows = events.map((ev) => {
+    const rows = events.map((event) => {
       const row = document.createElement("div");
       row.className = "history-row mono";
       const top = document.createElement("div");
       top.className = "history-top";
       const actionSpan = document.createElement("span");
-      actionSpan.textContent = `${ev.action ?? ""} (${ev.status ?? ""})`;
+      actionSpan.textContent = `${event.action ?? ""} (${event.status ?? ""})`;
       const timeSpan = document.createElement("span");
-      timeSpan.textContent = ev.at ? new Date(ev.at * 1000).toLocaleTimeString() : "";
+      timeSpan.textContent = event.at ? new Date(event.at * 1000).toLocaleTimeString() : "";
       top.append(actionSpan, timeSpan);
       const whyDiv = document.createElement("div");
       whyDiv.className = "history-why";
-      whyDiv.textContent = `${ev.owner ?? ""}${ev.why ? ` · ${ev.why}` : ""}`;
+      whyDiv.textContent = `${event.owner ?? ""}${event.why ? ` · ${event.why}` : ""}`;
       row.append(top, whyDiv);
       return row;
     });
@@ -378,80 +384,83 @@ function renderRoute() {
 
 function connectWs() {
   clearTimeout(state.reconnectTimer);
-  const proto = location.protocol === "https:" ? "wss:" : "ws:";
-  const ws = new WebSocket(`${proto}//${location.host}/ws`);
-  ws.binaryType = "arraybuffer";
-  state.ws = ws;
+  const protocol = location.protocol === "https:" ? "wss:" : "ws:";
+  const socket = new WebSocket(`${protocol}//${location.host}/ws`);
+  socket.binaryType = "arraybuffer";
+  state.ws = socket;
   dom.wsPill.dataset.state = "connecting";
   dom.wsLabel.textContent = "connecting";
 
-  ws.addEventListener("open", () => {
+  socket.addEventListener("open", () => {
     state.wsConnected = true;
     dom.wsPill.dataset.state = "ready";
     dom.wsLabel.textContent = "live";
     syncWatches();
   });
 
-  ws.addEventListener("message", (event) => {
+  socket.addEventListener("message", (event) => {
     if (event.data instanceof ArrayBuffer) {
       const frame = parseBinaryVideoFrame(event.data);
       if (!frame) return;
       ensureDecoder(frame.serial).handlePacket(frame);
-      const vs = state.videoStates.get(frame.serial);
-      if (vs?.phase !== "streaming") {
-        state.videoStates.set(frame.serial, { ...(vs ?? {}), phase: "streaming" });
+      const videoState = state.videoStates.get(frame.serial);
+      if (videoState?.phase !== "streaming") {
+        state.videoStates.set(frame.serial, { ...(videoState ?? {}), phase: "streaming" });
         renderOverlays(frame.serial);
       }
       return;
     }
-    let msg;
+    let message;
     try {
-      msg = JSON.parse(event.data);
+      message = JSON.parse(event.data);
     } catch {
       return;
     }
-    if (msg.type === "ready") {
-      state.owner = msg.owner || "";
+    if (message.type === "ready") {
+      state.owner = message.owner || "";
       dom.ownerLabel.textContent = state.owner || "—";
-      if (msg.initialSerial && !location.hash) {
-        location.hash = `#phone/${encodeURIComponent(msg.initialSerial)}`;
+      if (message.initialSerial && !location.hash) {
+        location.hash = `#phone/${encodeURIComponent(message.initialSerial)}`;
       }
-    } else if (msg.type === "phones") {
+    } else if (message.type === "phones") {
       state.phones.clear();
-      for (const p of msg.phones ?? []) state.phones.set(p.serial, p);
-      const c = msg.counts ?? { active: 0, busy: 0 };
-      dom.summaryCounts.textContent = `${c.active} ready · ${c.busy} busy`;
+      for (const phone of message.phones ?? []) state.phones.set(phone.serial, phone);
+      const counts = message.counts ?? { active: 0, busy: 0 };
+      dom.summaryCounts.textContent = `${counts.active} ready · ${counts.busy} busy`;
       if (state.view.mode === "wall") renderWall();
       else renderFocus();
       syncWatches();
-    } else if (msg.type === "video.meta") {
-      const dec = ensureDecoder(msg.serial);
-      dec.setCodec(msg.codec || "h264");
-      dec.setMetaDimensions(msg.width, msg.height);
-      state.videoStates.set(msg.serial, {
+    } else if (message.type === "video.meta") {
+      const decoder = ensureDecoder(message.serial);
+      decoder.setCodec(message.codec || "h264");
+      decoder.setMetaDimensions(message.width, message.height);
+      state.videoStates.set(message.serial, {
         phase: "streaming",
-        width: msg.width,
-        height: msg.height,
+        width: message.width,
+        height: message.height,
       });
       if (
         state.view.mode === "focus" &&
-        state.view.serial === msg.serial &&
-        msg.width &&
-        msg.height
+        state.view.serial === message.serial &&
+        message.width &&
+        message.height
       ) {
-        dom.bezelScreen.style.aspectRatio = `${msg.width} / ${msg.height}`;
+        dom.bezelScreen.style.aspectRatio = `${message.width} / ${message.height}`;
       }
-      renderOverlays(msg.serial);
-    } else if (msg.type === "video.error") {
-      state.watched.delete(msg.serial);
-      state.videoStates.set(msg.serial, { phase: "error", message: msg.message || msg.error });
-      renderOverlays(msg.serial);
-    } else if (msg.type === "control.error") {
-      showToast(msg.error || "Control refused");
+      renderOverlays(message.serial);
+    } else if (message.type === "video.error") {
+      state.watched.delete(message.serial);
+      state.videoStates.set(message.serial, {
+        phase: "error",
+        message: message.message || message.error,
+      });
+      renderOverlays(message.serial);
+    } else if (message.type === "control.error") {
+      showToast(message.error || "Control refused");
     }
   });
 
-  ws.addEventListener("close", () => {
+  socket.addEventListener("close", () => {
     state.wsConnected = false;
     state.watched.clear();
     dom.wsPill.dataset.state = "connecting";
@@ -473,9 +482,9 @@ dom.takeBtn.addEventListener("click", () => {
 dom.releaseBtn.addEventListener("click", () => {
   if (state.view.serial) void releaseLease(state.view.serial);
 });
-for (const btn of dom.hwBar.querySelectorAll(".hw-btn")) {
-  btn.addEventListener("click", () => {
-    const code = HARDWARE_KEYCODES[btn.dataset.hwKey];
+for (const button of dom.hwBar.querySelectorAll(".hw-btn")) {
+  button.addEventListener("click", () => {
+    const code = HARDWARE_KEYCODES[button.dataset.hwKey];
     if (!state.view.serial || code === undefined) return;
     sendWs({ type: "key", serial: state.view.serial, action: "down", keycode: code, meta: 0 });
     sendWs({ type: "key", serial: state.view.serial, action: "up", keycode: code, meta: 0 });

@@ -1,9 +1,10 @@
 import { AdbError } from "./adb";
 import { Android, listDevices as listAndroidDevices } from "./android";
-import { appleDeveloperDirectory, listAppleDevices } from "./apple-devices";
+import * as appleDevices from "./apple-devices";
+import * as env from "./env";
 import { IPhone } from "./ios";
 import type { DeviceInfo, DeviceTarget, Phone } from "./types";
-import { listUsbDevices, sameUdid } from "./usbmux";
+import * as usbmux from "./usbmux";
 
 export function parseDeviceTarget(serial: string): DeviceTarget {
   if (serial.startsWith("ios-sim:")) {
@@ -38,10 +39,10 @@ export async function listAllDevices(probe = true, targetSerial?: string): Promi
     const target = parseDeviceTarget(targetSerial);
     if (target.platform === "ios") {
       if (!probe && target.kind === "usb") {
-        const socketPath = process.env.AGENT_PHONE_USBMUX_SOCKET?.trim() || "/var/run/usbmuxd";
+        const socketPath = env.usbmuxSocket();
         try {
-          const usbDevices = await listUsbDevices(socketPath, 1000);
-          if (usbDevices.some((device) => sameUdid(device.udid, target.udid))) {
+          const usbDevices = await usbmux.listDevices(socketPath, 1000);
+          if (usbDevices.some((device) => usbmux.sameUdid(device.udid, target.udid))) {
             return [
               {
                 serial: target.serial,
@@ -53,11 +54,9 @@ export async function listAllDevices(probe = true, targetSerial?: string): Promi
               },
             ];
           }
-        } catch {
-          // Fall back to devicectl discovery when usbmuxd is unavailable.
-        }
+        } catch {}
       }
-      return listAppleDevices(target.kind);
+      return appleDevices.list(target.kind);
     }
     return listAndroidDevices(probe);
   }
@@ -67,9 +66,9 @@ export async function listAllDevices(probe = true, targetSerial?: string): Promi
       (error: unknown) => ({ ok: false as const, error }),
     ),
     (async () => {
-      const dir = await appleDeveloperDirectory();
-      if (!dir) return { available: false as const, devices: [] as DeviceInfo[] };
-      return { available: true as const, devices: await listAppleDevices() };
+      const directory = await appleDevices.developerDirectory();
+      if (!directory) return { available: false as const, devices: [] as DeviceInfo[] };
+      return { available: true as const, devices: await appleDevices.list() };
     })().then(
       (value) => ({ ok: true as const, value }),
       (error: unknown) => ({ ok: false as const, error }),

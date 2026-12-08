@@ -1,16 +1,11 @@
 import type { Socket } from "node:net";
-import { parseDeviceTarget } from "./devices";
+import * as devices from "./devices";
 import * as env from "./env";
-import {
-  allocateIosPorts,
-  buildIosCapabilities,
-  openMjpegSocket,
-  shouldTryDirectWda,
-  usbmuxSocketPath,
-} from "./ios";
+import * as ios from "./ios";
 import type { MirrorEvent, MirrorInput, MirrorPacket } from "./types";
-import { connectTcp, connectUsbPort, WdaClient, WdaHttpError } from "./usbmux";
-import { ensureWdaRunning } from "./wda-runner";
+import * as usbmux from "./usbmux";
+import { WdaClient, WdaHttpError } from "./usbmux";
+import * as wdaRunner from "./wda-runner";
 
 const ELEMENT_ID_KEY = "element-6066-11e4-a52e-4f735466cecf";
 const PACKET_FLAG_KEY_FRAME = 1n << 62n;
@@ -142,20 +137,20 @@ function deleteSessionOnce(hub: IosMirrorHub): void {
   }).catch(() => {});
 }
 
-function findMarker(buf: Uint8Array, byte1: number, byte2: number, start = 0): number {
-  for (let i = start; i < buf.byteLength - 1; i++) {
-    if (buf[i] === byte1 && buf[i + 1] === byte2) return i;
+function findMarker(buffer: Uint8Array, byte1: number, byte2: number, start = 0): number {
+  for (let i = start; i < buffer.byteLength - 1; i++) {
+    if (buffer[i] === byte1 && buffer[i + 1] === byte2) return i;
   }
   return -1;
 }
 
-function concatBytes(a: Uint8Array, b: Uint8Array): Uint8Array {
-  if (a.byteLength === 0) return b;
-  if (b.byteLength === 0) return a;
-  const out = new Uint8Array(a.byteLength + b.byteLength);
-  out.set(a, 0);
-  out.set(b, a.byteLength);
-  return out;
+function concatBytes(first: Uint8Array, second: Uint8Array): Uint8Array {
+  if (first.byteLength === 0) return second;
+  if (second.byteLength === 0) return first;
+  const combined = new Uint8Array(first.byteLength + second.byteLength);
+  combined.set(first, 0);
+  combined.set(second, first.byteLength);
+  return combined;
 }
 
 export function createMjpegParser(
@@ -229,18 +224,18 @@ function emitFrame(hub: IosMirrorHub, payload: Uint8Array, startMs: number): voi
 }
 
 function mapPoint(
-  x: number,
-  y: number,
+  inputX: number,
+  inputY: number,
   width: number,
   height: number,
   deviceWidth: number,
   deviceHeight: number,
 ): { x: number; y: number } {
-  const safeW = width > 0 ? width : deviceWidth;
-  const safeH = height > 0 ? height : deviceHeight;
+  const safeWidth = width > 0 ? width : deviceWidth;
+  const safeHeight = height > 0 ? height : deviceHeight;
   return {
-    x: clamp(Math.round((x / safeW) * deviceWidth), 0, Math.max(0, deviceWidth - 1)),
-    y: clamp(Math.round((y / safeH) * deviceHeight), 0, Math.max(0, deviceHeight - 1)),
+    x: clamp(Math.round((inputX / safeWidth) * deviceWidth), 0, Math.max(0, deviceWidth - 1)),
+    y: clamp(Math.round((inputY / safeHeight) * deviceHeight), 0, Math.max(0, deviceHeight - 1)),
   };
 }
 
@@ -252,8 +247,8 @@ function keycodeToText(keycode: number, meta: number): string | null {
   if (keycode === 62) return " ";
   if (keycode === 61) return "\t";
   if (keycode >= 7 && keycode <= 16) {
-    const idx = keycode - 7;
-    return shifted ? (SHIFTED_DIGITS[idx] ?? null) : String(idx);
+    const digitIndex = keycode - 7;
+    return shifted ? (SHIFTED_DIGITS[digitIndex] ?? null) : String(digitIndex);
   }
   if (keycode >= 29 && keycode <= 54) {
     return String.fromCharCode((shifted ? 65 : 97) + (keycode - 29));
@@ -287,6 +282,7 @@ function hardwareActionForKeycode(keycode: number): HardwareAction | null {
 
 async function sendHome(transport: MirrorTransport, signal: AbortSignal): Promise<void> {
   if (transport.kind === "direct") {
+    // [NOTE] Face ID iPhones on iOS 18 reject /wda/pressButton { name: "home" }; /wda/homescreen works on all models.
     await transport.client.request("POST", "/wda/homescreen", {}, 15_000);
     return;
   }
@@ -414,9 +410,7 @@ async function sendTextInput(
     const isNoSuchElement =
       (error instanceof AppiumHttpError || error instanceof WdaHttpError) &&
       error.code === "no such element";
-    if (!isNoSuchElement) {
-      if (!fallbackPasteboard) return;
-    }
+    if (!isNoSuchElement && !fallbackPasteboard) return;
   }
 
   if (activeId) {
@@ -429,26 +423,25 @@ async function sendTextInput(
     return;
   }
 
-  if (fallbackPasteboard) {
-    if (transport.kind === "direct") {
-      await transport.client.request(
-        "POST",
-        `${transport.prefix}/wda/setPasteboard`,
-        { content: Buffer.from(text, "utf8").toString("base64"), contentType: "plaintext" },
-        15_000,
-      );
-    } else {
-      await appiumRequest(
-        `${transport.endpoint}/execute/sync`,
-        "POST",
-        {
-          script: "mobile: setPasteboard",
-          args: [{ content: text, contentType: "plaintext" }],
-        },
-        15_000,
-        signal,
-      );
-    }
+  if (!fallbackPasteboard) return;
+  if (transport.kind === "direct") {
+    await transport.client.request(
+      "POST",
+      `${transport.prefix}/wda/setPasteboard`,
+      { content: Buffer.from(text, "utf8").toString("base64"), contentType: "plaintext" },
+      15_000,
+    );
+  } else {
+    await appiumRequest(
+      `${transport.endpoint}/execute/sync`,
+      "POST",
+      {
+        script: "mobile: setPasteboard",
+        args: [{ content: text, contentType: "plaintext" }],
+      },
+      15_000,
+      signal,
+    );
   }
 }
 
@@ -474,7 +467,7 @@ export function sendInput(serial: string, input: MirrorInput): boolean {
 
   switch (input.kind) {
     case "touch": {
-      const pt = mapPoint(
+      const point = mapPoint(
         input.x,
         input.y,
         input.width,
@@ -483,7 +476,7 @@ export function sendInput(serial: string, input: MirrorInput): boolean {
         state.deviceHeight,
       );
       if (input.action === "down") {
-        state.touch = { downX: pt.x, downY: pt.y };
+        state.touch = { downX: point.x, downY: point.y };
         return true;
       }
       if (input.action === "move") {
@@ -497,13 +490,13 @@ export function sendInput(serial: string, input: MirrorInput): boolean {
       state.touch = undefined;
       if (!touch) return true;
 
-      const dist = Math.hypot(pt.x - touch.downX, pt.y - touch.downY);
-      if (dist < TAP_SLOP_PT) {
+      const distance = Math.hypot(point.x - touch.downX, point.y - touch.downY);
+      if (distance < TAP_SLOP_PT) {
         return enqueueInput(hub, (transport, signal) =>
           sendPointerActions(
             transport,
             [
-              { type: "pointerMove", duration: 0, x: pt.x, y: pt.y },
+              { type: "pointerMove", duration: 0, x: point.x, y: point.y },
               { type: "pointerDown", button: 0 },
               { type: "pointerUp", button: 0 },
             ],
@@ -513,18 +506,18 @@ export function sendInput(serial: string, input: MirrorInput): boolean {
       }
       if (
         touch.downY >= state.deviceHeight - 36 &&
-        touch.downY - pt.y >= 60 &&
-        Math.abs(pt.x - touch.downX) < touch.downY - pt.y
+        touch.downY - point.y >= 60 &&
+        Math.abs(point.x - touch.downX) < touch.downY - point.y
       ) {
         return enqueueInput(hub, (transport, signal) => sendHome(transport, signal));
       }
       return enqueueInput(hub, (transport, signal) =>
-        sendDrag(transport, touch.downX, touch.downY, pt.x, pt.y, DRAG_DURATION_SEC, signal),
+        sendDrag(transport, touch.downX, touch.downY, point.x, point.y, DRAG_DURATION_SEC, signal),
       );
     }
     case "scroll": {
       if (input.hScroll === 0 && input.vScroll === 0) return true;
-      const pt = mapPoint(
+      const point = mapPoint(
         input.x,
         input.y,
         input.width,
@@ -533,14 +526,14 @@ export function sendInput(serial: string, input: MirrorInput): boolean {
         state.deviceHeight,
       );
       if (state.pendingScroll) {
-        state.pendingScroll.x = pt.x;
-        state.pendingScroll.y = pt.y;
+        state.pendingScroll.x = point.x;
+        state.pendingScroll.y = point.y;
         state.pendingScroll.hScroll += input.hScroll;
         state.pendingScroll.vScroll += input.vScroll;
       } else {
         state.pendingScroll = {
-          x: pt.x,
-          y: pt.y,
+          x: point.x,
+          y: point.y,
           hScroll: input.hScroll,
           vScroll: input.vScroll,
         };
@@ -553,7 +546,7 @@ export function sendInput(serial: string, input: MirrorInput): boolean {
         state.scrollScheduled = false;
         if (!scroll) return;
 
-        const dx =
+        const deltaX =
           Math.abs(scroll.hScroll) < 1e-6
             ? 0
             : Math.sign(scroll.hScroll) *
@@ -562,7 +555,7 @@ export function sendInput(serial: string, input: MirrorInput): boolean {
                 24,
                 Math.max(24, Math.round(state.deviceWidth * 0.65)),
               );
-        const dy =
+        const deltaY =
           Math.abs(scroll.vScroll) < 1e-6
             ? 0
             : Math.sign(scroll.vScroll) *
@@ -573,10 +566,10 @@ export function sendInput(serial: string, input: MirrorInput): boolean {
               );
         const maxX = Math.max(0, state.deviceWidth - 1);
         const maxY = Math.max(0, state.deviceHeight - 1);
-        const startX = clamp(Math.round(scroll.x - dx / 2), 0, maxX);
-        const endX = clamp(Math.round(scroll.x + dx / 2), 0, maxX);
-        const startY = clamp(Math.round(scroll.y - dy / 2), 0, maxY);
-        const endY = clamp(Math.round(scroll.y + dy / 2), 0, maxY);
+        const startX = clamp(Math.round(scroll.x - deltaX / 2), 0, maxX);
+        const endX = clamp(Math.round(scroll.x + deltaX / 2), 0, maxX);
+        const startY = clamp(Math.round(scroll.y - deltaY / 2), 0, maxY);
+        const endY = clamp(Math.round(scroll.y + deltaY / 2), 0, maxY);
         if (startX === endX && startY === endY) return;
         await sendDrag(transport, startX, startY, endX, endY, DRAG_DURATION_SEC, signal);
       });
@@ -584,15 +577,17 @@ export function sendInput(serial: string, input: MirrorInput): boolean {
     case "key": {
       if (input.action !== "down") return true;
       if (input.keycode === 4) {
-        const y = Math.round(state.deviceHeight * 0.5);
+        const centerY = Math.round(state.deviceHeight * 0.5);
         const toX = Math.round(state.deviceWidth * 0.75);
         return enqueueInput(hub, (transport, signal) =>
-          sendDrag(transport, 0, y, toX, y, DRAG_DURATION_SEC, signal),
+          sendDrag(transport, 0, centerY, toX, centerY, DRAG_DURATION_SEC, signal),
         );
       }
-      const hw = hardwareActionForKeycode(input.keycode);
-      if (hw) {
-        return enqueueInput(hub, (transport, signal) => sendHardwareAction(transport, hw, signal));
+      const hardwareAction = hardwareActionForKeycode(input.keycode);
+      if (hardwareAction) {
+        return enqueueInput(hub, (transport, signal) =>
+          sendHardwareAction(transport, hardwareAction, signal),
+        );
       }
       const text = keycodeToText(input.keycode, input.meta);
       if (text !== null) {
@@ -672,10 +667,10 @@ function emit(listener: Subscriber, event: MirrorEvent): void {
 }
 
 function closeHub(serial: string, hub: IosMirrorHub): void {
-  const prev = hub.state;
+  const previousState = hub.state;
   hub.state = { phase: "closed" };
-  if (prev.phase === "starting" || prev.phase === "streaming") {
-    prev.abort.abort();
+  if (previousState.phase === "starting" || previousState.phase === "streaming") {
+    previousState.abort.abort();
   }
   if (hub.directClient) {
     hub.directClient.close();
@@ -685,8 +680,8 @@ function closeHub(serial: string, hub: IosMirrorHub): void {
   if (hubs.get(serial) === hub) hubs.delete(serial);
 }
 
-function abortableSleep(ms: number, signal: AbortSignal): Promise<void> {
-  if (signal.aborted || ms <= 0) return Promise.resolve();
+function abortableSleep(delayMs: number, signal: AbortSignal): Promise<void> {
+  if (signal.aborted || delayMs <= 0) return Promise.resolve();
   return new Promise((resolve) => {
     const onAbort = () => {
       clearTimeout(timer);
@@ -695,7 +690,7 @@ function abortableSleep(ms: number, signal: AbortSignal): Promise<void> {
     const timer = setTimeout(() => {
       signal.removeEventListener("abort", onAbort);
       resolve();
-    }, ms);
+    }, delayMs);
     signal.addEventListener("abort", onAbort, { once: true });
   });
 }
@@ -739,7 +734,6 @@ async function streamMjpeg(
       if (value) feed(value);
     }
   } catch {
-    // Fall back to WDA screenshot polling when MJPEG is unavailable, times out, or drops.
   } finally {
     clearTimeout(firstFrameTimer);
     hubSignal.removeEventListener("abort", onHubAbort);
@@ -759,7 +753,7 @@ async function streamDirectMjpeg(
 ): Promise<void> {
   let socket: Socket;
   try {
-    socket = await openMjpegSocket(udid, physical, mjpegServerPort, 800);
+    socket = await ios.openMjpegSocket(udid, physical, mjpegServerPort, 800);
   } catch {
     return;
   }
@@ -876,12 +870,12 @@ async function startDirectMirror(
   udid: string,
   physical: boolean,
 ): Promise<DirectMirrorStart> {
-  const { wdaLocalPort, mjpegServerPort } = await allocateIosPorts(udid);
+  const { wdaLocalPort, mjpegServerPort } = await ios.allocateIosPorts(udid);
   if (isClosed(hub)) throw new Error("mirror_closed");
 
   const socket = physical
-    ? await connectUsbPort(udid, 8100, usbmuxSocketPath(), 1_000)
-    : await connectTcp("127.0.0.1", wdaLocalPort, 500);
+    ? await usbmux.connectPort(udid, 8100, env.usbmuxSocket(), 1_000)
+    : await usbmux.connectTcp("127.0.0.1", wdaLocalPort, 500);
 
   if (isClosed(hub)) {
     socket.destroy();
@@ -962,7 +956,7 @@ async function runHub(serial: string, hub: IosMirrorHub): Promise<void> {
   const abort = hub.state.abort;
 
   try {
-    const target = parseDeviceTarget(serial);
+    const target = devices.parseDeviceTarget(serial);
     if (target.platform !== "ios") {
       throw new Error(`Not an iOS target: ${serial}`);
     }
@@ -970,15 +964,15 @@ async function runHub(serial: string, hub: IosMirrorHub): Promise<void> {
     const physical = target.kind === "usb";
 
     let direct: DirectMirrorStart | undefined;
-    if (shouldTryDirectWda()) {
+    if (env.iosDirectEnabled()) {
       try {
         direct = await startDirectMirror(hub, target.udid, physical);
       } catch {
         if (isClosed(hub) || abort.signal.aborted) return;
-        if (process.env.AGENT_PHONE_IOS_AUTOSTART !== "0") {
+        if (env.iosAutostartEnabled()) {
           try {
-            const ports = await allocateIosPorts(target.udid);
-            const started = await ensureWdaRunning(target.udid, physical, ports, {
+            const ports = await ios.allocateIosPorts(target.udid);
+            const started = await wdaRunner.ensureRunning(target.udid, physical, ports, {
               signal: abort.signal,
             });
             if (isClosed(hub) || abort.signal.aborted) return;
@@ -987,7 +981,6 @@ async function runHub(serial: string, hub: IosMirrorHub): Promise<void> {
             }
           } catch {
             if (isClosed(hub) || abort.signal.aborted) return;
-            // Fall back transparently to Appium when direct WDA is unavailable.
           }
         }
       }
@@ -1037,13 +1030,19 @@ async function runHub(serial: string, hub: IosMirrorHub): Promise<void> {
     }
 
     const base = env.appiumUrl();
-    const caps = await buildIosCapabilities(target.udid, physical);
+    const capabilities = await ios.buildIosCapabilities(target.udid, physical);
     if (isClosed(hub)) return;
 
     const session = await appiumRequest<{
       sessionId?: string;
       capabilities?: Record<string, unknown>;
-    }>(`${base}/session`, "POST", { capabilities: { alwaysMatch: caps } }, 300_000, abort.signal);
+    }>(
+      `${base}/session`,
+      "POST",
+      { capabilities: { alwaysMatch: capabilities } },
+      300_000,
+      abort.signal,
+    );
     if (!session?.sessionId) {
       throw new Error("Appium returned no session ID.");
     }
@@ -1093,7 +1092,7 @@ async function runHub(serial: string, hub: IosMirrorHub): Promise<void> {
     const mjpegPort = Number(
       session.capabilities?.mjpegServerPort ??
         session.capabilities?.["appium:mjpegServerPort"] ??
-        caps["appium:mjpegServerPort"],
+        capabilities["appium:mjpegServerPort"],
     );
 
     if (Number.isInteger(mjpegPort) && mjpegPort > 0) {

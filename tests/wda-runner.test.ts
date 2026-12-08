@@ -5,12 +5,8 @@ import { mkdir, mkdtemp, rm, utimes, writeFile } from "node:fs/promises";
 import { createServer as createHttpServer, type Server as HttpServer } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import {
-  ensureWdaRunning,
-  findCachedXctestrun,
-  probeDirectWda,
-  type WdaSpawnedProcess,
-} from "../src/wda-runner";
+import type { WdaSpawnedProcess } from "../src/types";
+import * as wdaRunner from "../src/wda-runner";
 
 class FakeChildProcess extends EventEmitter implements WdaSpawnedProcess {
   unrefCalled = false;
@@ -53,27 +49,27 @@ async function createProductsDir(derivedDataPath: string): Promise<string> {
   return products;
 }
 
-test("findCachedXctestrun returns undefined when Products directory or matching file is missing", async () => {
-  expect(await findCachedXctestrun(join(tempDir, "missing"), true)).toBeUndefined();
+test("findXctestrun returns undefined when Products directory or matching file is missing", async () => {
+  expect(await wdaRunner.findXctestrun(join(tempDir, "missing"), true)).toBeUndefined();
 
   const products = await createProductsDir(tempDir);
   await writeFile(join(products, "README.txt"), "not xctestrun");
-  expect(await findCachedXctestrun(tempDir, true)).toBeUndefined();
-  expect(await findCachedXctestrun(tempDir, false)).toBeUndefined();
+  expect(await wdaRunner.findXctestrun(tempDir, true)).toBeUndefined();
+  expect(await wdaRunner.findXctestrun(tempDir, false)).toBeUndefined();
 });
 
-test("findCachedXctestrun selects iphoneos for physical and iphonesimulator for simulator", async () => {
+test("findXctestrun selects iphoneos for physical and iphonesimulator for simulator", async () => {
   const products = await createProductsDir(tempDir);
   const physicalFile = join(products, "WebDriverAgentRunner_iphoneos17.5-arm64.xctestrun");
   const simFile = join(products, "WebDriverAgentRunner_iphonesimulator18.0-arm64.xctestrun");
   await writeFile(physicalFile, "<plist/>");
   await writeFile(simFile, "<plist/>");
 
-  expect(await findCachedXctestrun(tempDir, true)).toBe(physicalFile);
-  expect(await findCachedXctestrun(tempDir, false)).toBe(simFile);
+  expect(await wdaRunner.findXctestrun(tempDir, true)).toBe(physicalFile);
+  expect(await wdaRunner.findXctestrun(tempDir, false)).toBe(simFile);
 });
 
-test("findCachedXctestrun picks the newest mtimeMs when multiple files match", async () => {
+test("findXctestrun picks the newest mtimeMs when multiple files match", async () => {
   const products = await createProductsDir(tempDir);
   const older = join(products, "WebDriverAgentRunner_iphoneos17.0-arm64.xctestrun");
   const newer = join(products, "WebDriverAgentRunner_iPhoneOS18.2-arm64.xctestrun");
@@ -85,10 +81,10 @@ test("findCachedXctestrun picks the newest mtimeMs when multiple files match", a
   await utimes(older, tOld, tOld);
   await utimes(newer, tNew, tNew);
 
-  expect(await findCachedXctestrun(tempDir, true)).toBe(newer);
+  expect(await wdaRunner.findXctestrun(tempDir, true)).toBe(newer);
 });
 
-test("probeDirectWda returns true when WDA /status responds on simulator port and false otherwise", async () => {
+test("probe returns true when WDA /status responds on simulator port and false otherwise", async () => {
   const server: HttpServer = createHttpServer((req, res) => {
     if (req.method === "GET" && req.url === "/status") {
       res.writeHead(200, { "Content-Type": "application/json" });
@@ -106,21 +102,21 @@ test("probeDirectWda returns true when WDA /status responds on simulator port an
   }
 
   try {
-    expect(await probeDirectWda("sim-udid", false, address.port, 500)).toBe(true);
+    expect(await wdaRunner.probe("sim-udid", false, address.port, 500)).toBe(true);
   } finally {
     await new Promise<void>((resolve) => server.close(() => resolve()));
   }
 
-  expect(await probeDirectWda("sim-udid", false, address.port, 200)).toBe(false);
+  expect(await wdaRunner.probe("sim-udid", false, address.port, 200)).toBe(false);
 });
 
-test("ensureWdaRunning returns false when AGENT_PHONE_IOS_AUTOSTART=0", async () => {
+test("ensureRunning returns false when AGENT_PHONE_IOS_AUTOSTART=0", async () => {
   process.env.AGENT_PHONE_IOS_AUTOSTART = "0";
   const products = await createProductsDir(tempDir);
   await writeFile(join(products, "WebDriverAgentRunner_iphoneos18.0-arm64.xctestrun"), "<plist/>");
 
   let spawned = false;
-  const started = await ensureWdaRunning(
+  const started = await wdaRunner.ensureRunning(
     "udid-disabled",
     true,
     { wdaLocalPort: 20000, derivedDataPath: tempDir },
@@ -138,9 +134,9 @@ test("ensureWdaRunning returns false when AGENT_PHONE_IOS_AUTOSTART=0", async ()
   expect(spawned).toBe(false);
 });
 
-test("ensureWdaRunning returns false when no cached .xctestrun exists", async () => {
+test("ensureRunning returns false when no cached .xctestrun exists", async () => {
   let spawned = false;
-  const started = await ensureWdaRunning(
+  const started = await wdaRunner.ensureRunning(
     "udid-missing",
     true,
     { wdaLocalPort: 20000, derivedDataPath: tempDir },
@@ -158,7 +154,7 @@ test("ensureWdaRunning returns false when no cached .xctestrun exists", async ()
   expect(spawned).toBe(false);
 });
 
-test("ensureWdaRunning spawns detached xcodebuild with DEVELOPER_DIR, unrefs, and polls until ready", async () => {
+test("ensureRunning spawns detached xcodebuild with DEVELOPER_DIR, unrefs, and polls until ready", async () => {
   const products = await createProductsDir(tempDir);
   const xctestrun = join(products, "WebDriverAgentRunner_iphoneos18.0-arm64.xctestrun");
   await writeFile(xctestrun, "<plist/>");
@@ -166,7 +162,7 @@ test("ensureWdaRunning spawns detached xcodebuild with DEVELOPER_DIR, unrefs, an
   const spawns: SpawnCall[] = [];
   let probeAttempts = 0;
 
-  const started = await ensureWdaRunning(
+  const started = await wdaRunner.ensureRunning(
     "00008020-000123456789002E",
     true,
     { wdaLocalPort: 20000, derivedDataPath: tempDir },
@@ -206,12 +202,12 @@ test("ensureWdaRunning spawns detached xcodebuild with DEVELOPER_DIR, unrefs, an
   expect(call.child.unrefCalled).toBe(true);
 });
 
-test("ensureWdaRunning returns false early when spawned process exits before probe succeeds", async () => {
+test("ensureRunning returns false early when spawned process exits before probe succeeds", async () => {
   const products = await createProductsDir(tempDir);
   await writeFile(join(products, "WebDriverAgentRunner_iphoneos18.0-arm64.xctestrun"), "<plist/>");
 
   const start = performance.now();
-  const started = await ensureWdaRunning(
+  const started = await wdaRunner.ensureRunning(
     "udid-crash",
     true,
     { wdaLocalPort: 20000, derivedDataPath: tempDir },
@@ -233,7 +229,7 @@ test("ensureWdaRunning returns false early when spawned process exits before pro
   expect(elapsed).toBeLessThan(1_000);
 });
 
-test("ensureWdaRunning deduplicates concurrent calls for the same UDID", async () => {
+test("ensureRunning deduplicates concurrent calls for the same UDID", async () => {
   const products = await createProductsDir(tempDir);
   await writeFile(join(products, "WebDriverAgentRunner_iphoneos18.0-arm64.xctestrun"), "<plist/>");
 
@@ -256,9 +252,9 @@ test("ensureWdaRunning deduplicates concurrent calls for the same UDID", async (
 
   const ports = { wdaLocalPort: 20000, derivedDataPath: tempDir };
   const [first, second, third] = await Promise.all([
-    ensureWdaRunning("udid-dedup", true, ports, options),
-    ensureWdaRunning("udid-dedup", true, ports, options),
-    ensureWdaRunning("udid-dedup", true, ports, options),
+    wdaRunner.ensureRunning("udid-dedup", true, ports, options),
+    wdaRunner.ensureRunning("udid-dedup", true, ports, options),
+    wdaRunner.ensureRunning("udid-dedup", true, ports, options),
   ]);
 
   expect(first).toBe(true);
@@ -267,7 +263,7 @@ test("ensureWdaRunning deduplicates concurrent calls for the same UDID", async (
   expect(spawnCount).toBe(1);
 });
 
-test("ensureWdaRunning respects AbortSignal cancellation", async () => {
+test("ensureRunning respects AbortSignal cancellation", async () => {
   const products = await createProductsDir(tempDir);
   await writeFile(join(products, "WebDriverAgentRunner_iphoneos18.0-arm64.xctestrun"), "<plist/>");
 
@@ -275,7 +271,7 @@ test("ensureWdaRunning respects AbortSignal cancellation", async () => {
   setTimeout(() => controller.abort(), 30);
 
   const start = performance.now();
-  const started = await ensureWdaRunning(
+  const started = await wdaRunner.ensureRunning(
     "udid-abort",
     true,
     { wdaLocalPort: 20000, derivedDataPath: tempDir },

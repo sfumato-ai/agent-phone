@@ -3,7 +3,7 @@ import { chmod, mkdir, mkdtemp, rm } from "node:fs/promises";
 import { createServer } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { parseXmlPlist } from "../src/usbmux";
+import * as usbmux from "../src/usbmux";
 
 let folder: string;
 
@@ -132,7 +132,7 @@ async function runScript(script: string, extraEnv: Record<string, string> = {}) 
 
 function discover(kind?: "usb" | "simulator", failTool?: string) {
   return runScript(
-    `import { listAppleDevices } from "./src/apple-devices"; console.log(JSON.stringify(await listAppleDevices(${JSON.stringify(kind)})))`,
+    `import * as appleDevices from "./src/apple-devices"; console.log(JSON.stringify(await appleDevices.list(${JSON.stringify(kind)})))`,
     failTool ? { FAIL_TOOL: failTool } : {},
   );
 }
@@ -256,7 +256,7 @@ test("parses Xcode 27.1 devicectl properties.state and properties.software witho
     },
   ];
   const found = await runScript(
-    'import { listAppleDevices } from "./src/apple-devices"; console.log(JSON.stringify(await listAppleDevices("usb")))',
+    'import * as appleDevices from "./src/apple-devices"; console.log(JSON.stringify(await appleDevices.list("usb")))',
     { PHONES: JSON.stringify({ result: { devices: xcode27Devices } }) },
   );
   expect(found).toEqual([
@@ -328,7 +328,7 @@ test("listAllDevices uses usbmuxd fast path for non-probe USB iOS checks and fal
         const total = buf.readUInt32LE(0);
         if (buf.length < total) return;
         const tag = buf.readUInt32LE(12);
-        const req = parseXmlPlist(buf.subarray(16, total).toString("utf8")) as Record<
+        const req = usbmux.parseXmlPlist(buf.subarray(16, total).toString("utf8")) as Record<
           string,
           unknown
         >;

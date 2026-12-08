@@ -3,27 +3,28 @@ import { mkdtemp, readFile, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { promisify } from "node:util";
+import * as env from "./env";
 import type { DeviceInfo } from "./types";
 
 const exec = promisify(execFile);
 
-export async function appleDeveloperDirectory(): Promise<string | undefined> {
-  const selected = process.env.DEVELOPER_DIR;
+export async function developerDirectory(): Promise<string | undefined> {
+  const selected = env.developerDir();
   if (selected?.endsWith("/CommandLineTools")) return undefined;
   if (selected) {
-    const dir = selected.endsWith(".app") ? join(selected, "Contents/Developer") : selected;
-    if (!(await Bun.file(join(dir, "usr/bin/xcodebuild")).exists())) {
+    const directory = selected.endsWith(".app") ? join(selected, "Contents/Developer") : selected;
+    if (!(await Bun.file(join(directory, "usr/bin/xcodebuild")).exists())) {
       throw new Error("Invalid DEVELOPER_DIR: select a full Xcode installation.");
     }
-    return dir;
+    return directory;
   }
   if (process.platform !== "darwin") return undefined;
   const active = await exec("/usr/bin/xcode-select", ["-p"]).then(
-    (r) => r.stdout.trim(),
+    (reply) => reply.stdout.trim(),
     () => "",
   );
-  for (const dir of [active, "/Applications/Xcode.app/Contents/Developer"]) {
-    if (dir && (await Bun.file(join(dir, "usr/bin/simctl")).exists())) return dir;
+  for (const directory of [active, "/Applications/Xcode.app/Contents/Developer"]) {
+    if (directory && (await Bun.file(join(directory, "usr/bin/simctl")).exists())) return directory;
   }
   return undefined;
 }
@@ -41,28 +42,28 @@ function parseSimulatorOsVersion(runtime: string): string {
   return match?.[1]?.replaceAll("-", ".") ?? "";
 }
 
-async function simulators(dir: string): Promise<DeviceInfo[]> {
+async function simulators(directory: string): Promise<DeviceInfo[]> {
   const { stdout } = await exec("xcrun", ["simctl", "list", "devices", "available", "--json"], {
-    env: { ...process.env, DEVELOPER_DIR: dir },
+    env: env.withDeveloperDir(directory),
     timeout: 15_000,
     maxBuffer: 8 * 1024 * 1024,
   });
   const result: { devices: Record<string, Simulator[]> } = JSON.parse(stdout);
   const phones: DeviceInfo[] = [];
-  for (const [runtime, list] of Object.entries(result.devices)) {
+  for (const [runtime, entries] of Object.entries(result.devices)) {
     const osVersion = parseSimulatorOsVersion(runtime);
-    for (const d of list) {
+    for (const simulator of entries) {
       if (
-        !d.isAvailable ||
-        !d.deviceTypeIdentifier?.startsWith("com.apple.CoreSimulator.SimDeviceType.iPhone-")
+        !simulator.isAvailable ||
+        !simulator.deviceTypeIdentifier?.startsWith("com.apple.CoreSimulator.SimDeviceType.iPhone-")
       ) {
         continue;
       }
-      const model = d.deviceTypeIdentifier.split(".").at(-1)?.replaceAll("-", " ") ?? "";
-      const state = d.state === "Booted" ? "device" : d.state.toLowerCase();
+      const model = simulator.deviceTypeIdentifier.split(".").at(-1)?.replaceAll("-", " ") ?? "";
+      const state = simulator.state === "Booted" ? "device" : simulator.state.toLowerCase();
       phones.push({
-        serial: `ios-sim:${d.udid}`,
-        name: d.name ?? "",
+        serial: `ios-sim:${simulator.udid}`,
+        name: simulator.name ?? "",
         model,
         platform: "ios",
         kind: "simulator",
@@ -134,7 +135,7 @@ function parseOsVersionNumber(version?: OsVersionNumber): string {
   return version?.stringValue ?? "";
 }
 
-async function usbPhones(dir: string): Promise<DeviceInfo[]> {
+async function usbPhones(directory: string): Promise<DeviceInfo[]> {
   const temp = await mkdtemp(join(tmpdir(), "agent-phone-xcode-"));
   const path = join(temp, "devices.json");
   try {
@@ -142,28 +143,29 @@ async function usbPhones(dir: string): Promise<DeviceInfo[]> {
       "xcrun",
       ["devicectl", "list", "devices", "--quiet", "--timeout", "12", "--json-output", path],
       {
-        env: { ...process.env, DEVELOPER_DIR: dir },
+        env: env.withDeveloperDir(directory),
         timeout: 15_000,
       },
     );
     const report: { result: { devices: Physical[] } } = JSON.parse(await readFile(path, "utf8"));
     const phones: DeviceInfo[] = [];
     for (const device of report.result.devices) {
-      const hw = device.properties?.hardware ?? device.hardwareProperties;
+      const hardware = device.properties?.hardware ?? device.hardwareProperties;
       const connection = device.properties?.connection ?? device.connectionProperties;
-      const devState = device.properties?.state;
+      const deviceState = device.properties?.state;
       const software = device.properties?.software;
-      const dev = device.properties?.device ?? device.deviceProperties;
+      const deviceProperties = device.properties?.device ?? device.deviceProperties;
       if (
-        !hw?.udid ||
-        !hw.productType?.startsWith("iPhone") ||
-        (hw.reality && hw.reality !== "physical")
+        !hardware?.udid ||
+        !hardware.productType?.startsWith("iPhone") ||
+        (hardware.reality && hardware.reality !== "physical")
       ) {
         continue;
       }
       if (connection?.transportType !== "wired") continue;
 
-      const developerModeStatus = devState?.developerModeStatus ?? dev?.developerModeStatus;
+      const developerModeStatus =
+        deviceState?.developerModeStatus ?? deviceProperties?.developerModeStatus;
       let state: string;
       let problem: string | null;
       if (connection.pairingState !== "paired") {
@@ -179,21 +181,21 @@ async function usbPhones(dir: string): Promise<DeviceInfo[]> {
           connection.state === "available" ||
           connection.state === "connected" ||
           connection.tunnelState !== "unavailable" ||
-          devState !== undefined ||
-          dev !== undefined;
+          deviceState !== undefined ||
+          deviceProperties !== undefined;
         state = reachable ? "device" : "offline";
         problem = reachable ? null : "offline";
       }
 
       phones.push({
-        serial: `ios:${hw.udid}`,
-        name: devState?.name ?? dev?.name ?? "",
-        model: hw.marketingName ?? hw.productType,
+        serial: `ios:${hardware.udid}`,
+        name: deviceState?.name ?? deviceProperties?.name ?? "",
+        model: hardware.marketingName ?? hardware.productType,
         platform: "ios",
         kind: "usb",
         osVersion:
           parseOsVersionNumber(software?.osVersionNumber) ||
-          parseOsVersionNumber(dev?.osVersionNumber),
+          parseOsVersionNumber(deviceProperties?.osVersionNumber),
         state,
         problem,
       });
@@ -204,11 +206,14 @@ async function usbPhones(dir: string): Promise<DeviceInfo[]> {
   }
 }
 
-export async function listAppleDevices(kind?: "simulator" | "usb"): Promise<DeviceInfo[]> {
-  const dir = await appleDeveloperDirectory();
-  if (!dir) return [];
-  if (kind === "simulator") return simulators(dir);
-  if (kind === "usb") return usbPhones(dir);
-  const [sim, usb] = await Promise.all([simulators(dir), usbPhones(dir)]);
-  return [...sim, ...usb];
+export async function list(kind?: "simulator" | "usb"): Promise<DeviceInfo[]> {
+  const directory = await developerDirectory();
+  if (!directory) return [];
+  if (kind === "simulator") return simulators(directory);
+  if (kind === "usb") return usbPhones(directory);
+  const [simulatorDevices, usbDevices] = await Promise.all([
+    simulators(directory),
+    usbPhones(directory),
+  ]);
+  return [...simulatorDevices, ...usbDevices];
 }

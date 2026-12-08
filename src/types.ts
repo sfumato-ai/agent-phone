@@ -1,3 +1,5 @@
+import type { SpawnOptions } from "node:child_process";
+
 export type Platform = "android" | "ios";
 
 export type DeviceKind = "usb" | "emulator" | "simulator";
@@ -120,4 +122,85 @@ export type WatchHandle = {
   port: number;
   owner: string;
   stop: () => void;
+};
+
+export type UsbmuxDevice = {
+  deviceId: number;
+  udid: string;
+  connectionType: string;
+};
+
+export type WdaResponse<T> = {
+  status: number;
+  sessionId?: string;
+  value: T;
+};
+
+export type WdaSourceNode = {
+  type?: string;
+  label?: string | null;
+  name?: string | null;
+  rawIdentifier?: string | null;
+  value?: string | number | boolean | null;
+  isEnabled?: string | boolean;
+  isFocused?: string | boolean;
+  isHittable?: string | boolean;
+  rect?: { x: number; y: number; width: number; height: number };
+  children?: WdaSourceNode[];
+};
+
+export type UiControl = {
+  text: string;
+  desc: string;
+  id: string;
+  center: [number, number];
+  clickable: boolean;
+  focused: boolean;
+};
+
+export type ParsedControl = UiControl & {
+  rawLabel: string;
+  editable: boolean;
+};
+
+export type IosKey =
+  | { kind: "button"; name: "home" | "volumeUp" | "volumeDown" }
+  | { kind: "lock" }
+  | { kind: "unlock" };
+
+export type IosPorts = {
+  wdaLocalPort: number;
+  mjpegServerPort: number;
+  derivedDataPath: string;
+};
+
+export type WdaSpawnedProcess = {
+  exitCode?: number | null;
+  unref(): void;
+  once(
+    event: "exit",
+    listener: (code: number | null, signal: NodeJS.Signals | null) => void,
+  ): unknown;
+  once(event: "error", listener: (error: Error) => void): unknown;
+  off?(
+    event: "exit",
+    listener: (code: number | null, signal: NodeJS.Signals | null) => void,
+  ): unknown;
+  off?(event: "error", listener: (error: Error) => void): unknown;
+};
+
+export type WdaSpawnFn = (
+  command: string,
+  args: readonly string[],
+  options: SpawnOptions,
+) => WdaSpawnedProcess;
+
+export type WdaStartOptions = {
+  timeoutMs?: number;
+  pollIntervalMs?: number;
+  signal?: AbortSignal;
+  developerDir?: string;
+  xcodebuildBin?: string;
+  spawn?: WdaSpawnFn;
+  probe?: () => Promise<boolean>;
 };
