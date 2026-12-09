@@ -10,7 +10,19 @@ Agent Phone is a TypeScript CLI that lets a coding agent control Android and iOS
 
 ## Connect a device
 
-Install Bun and Redis, then run `bun install --frozen-lockfile`. Start Redis on the same host. On macOS with Homebrew, run `brew services start redis`.
+Install Bun and Redis, start Redis on the same host, then install `agent-phone` globally or run it from a checkout.
+
+```sh
+# macOS with Homebrew
+brew install redis oven-sh/bun/bun
+brew services start redis
+
+# Global install with Bun
+bun add -g agent-phone
+agent-phone --version
+```
+
+You can also run it without a global install using `bunx agent-phone`, or run from source after cloning the repository with `bun install --frozen-lockfile` and `./agent-phone`.
 
 | Target | Serial format | Requirements |
 | --- | --- | --- |
