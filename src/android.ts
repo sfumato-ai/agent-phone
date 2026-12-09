@@ -50,6 +50,22 @@ function shellQuote(value: string): string {
   return `'${value.replaceAll("'", "'\\''")}'`;
 }
 
+function isSafeHttpUrl(value: string): boolean {
+  if (!value || value.length > 2048 || /[\s"'`\\]/.test(value)) return false;
+  for (let i = 0; i < value.length; i++) {
+    const code = value.charCodeAt(i);
+    if (code <= 0x1f || code === 0x7f) return false;
+  }
+  try {
+    const parsed = new URL(value);
+    return (
+      (parsed.protocol === "http:" || parsed.protocol === "https:") && parsed.hostname.length > 0
+    );
+  } catch {
+    return false;
+  }
+}
+
 const FACTS_SCRIPT = [
   "getprop sys.boot_completed",
   "getprop ro.build.version.release",
@@ -234,20 +250,42 @@ export class Android implements Phone {
     flags: ActionFlags = {},
   ): Promise<unknown> {
     if (command === "open") {
-      const pkg = words[0] ?? "";
-      if (!/^[a-zA-Z]\w*(\.\w+)+$/.test(pkg)) throw new Error("invalid_package");
+      const target = words[0] ?? "";
+      if (/^https?:\/\//i.test(target)) {
+        if (flags.url !== undefined || !isSafeHttpUrl(target)) throw new Error("invalid_url");
+        await beforeInput();
+        const { output, exit } = await adb.shell(
+          this.serial,
+          `am start -a android.intent.action.VIEW -d ${shellQuote(target)}`,
+        );
+        if (exit !== 0) throw new Error(output.trim() || "ADB command failed");
+        return null;
+      }
+      if (!/^[a-zA-Z]\w*(\.\w+)+$/.test(target)) throw new Error("invalid_package");
+      if (flags.url !== undefined && !isSafeHttpUrl(flags.url)) throw new Error("invalid_url");
       await beforeInput();
       if (flags.fresh) {
-        const stopped = await adb.shell(this.serial, `am force-stop ${pkg}`);
+        const stopped = await adb.shell(this.serial, `am force-stop ${target}`);
         if (stopped.exit !== 0) throw new Error(stopped.output.trim() || "ADB command failed");
+      }
+      if (flags.url !== undefined) {
+        const { output, exit } = await adb.shell(
+          this.serial,
+          `am start -a android.intent.action.VIEW -p ${target} -d ${shellQuote(flags.url)}`,
+        );
+        if (exit !== 0) throw new Error(output.trim() || "ADB command failed");
+        return null;
       }
       const { output, exit } = await adb.shell(
         this.serial,
-        `monkey -p ${pkg} -c android.intent.category.LAUNCHER 1`,
+        `monkey -p ${target} -c android.intent.category.LAUNCHER 1`,
       );
       if (exit !== 0) throw new Error(output.trim() || "ADB command failed");
       if (!output.includes("Events injected: 1")) throw new Error("Android refused open");
       return null;
+    }
+    if (command === "paste") {
+      throw new Error("unsupported_android_paste");
     }
     if (command === "key") {
       const code = resolveKey(words[0] ?? "");

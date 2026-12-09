@@ -23,6 +23,7 @@ function actionOptions(options: string[]) {
     else if (flag === "--fresh") flags.fresh = true;
     else if (flag === "--scan") flags.scan = true;
     else if (flag === "--meta") flags.meta = Number(rawFlags[++i]);
+    else if (flag === "--url") flags.url = rawFlags[++i];
   }
   return { words, selector, flags };
 }

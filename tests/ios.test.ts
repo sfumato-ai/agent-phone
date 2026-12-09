@@ -15,6 +15,13 @@ import {
   resolveIosKey,
   validateIosRemotePath,
 } from "../src/ios";
+import {
+  DTX_MSG_DISPATCH,
+  DTX_MSG_OK,
+  DtxFrameReader,
+  encodeDtxDispatch,
+  encodeDtxMessage,
+} from "../src/ios-ax";
 import * as iosHid from "../src/ios-hid";
 import type { IosHidClient, UiControl, WdaSourceNode } from "../src/types";
 import * as usbmux from "../src/usbmux";
@@ -1824,10 +1831,9 @@ test("physical CLI key, selector tap, coordinate tap, and swipe use IndigoHID wh
     expect(hidActions).toEqual([
       { kind: "button", name: "home" },
       { kind: "flushAndClose", drainMs: 60 },
-      { kind: "tap", x: 0.5, y: 250 / 800, holdMs: 30 },
+      { kind: "tap", x: 0.5, y: 250 / 800, holdMs: 50 },
       { kind: "flushAndClose", drainMs: 60 },
-      { kind: "tap", x: 0.25, y: 0.5, holdMs: 30 },
-      { kind: "flushAndClose", drainMs: 60 },
+      { kind: "tap", x: 0.25, y: 0.5, holdMs: 50 },
       {
         kind: "drag",
         startX: 0.25,
@@ -1839,6 +1845,7 @@ test("physical CLI key, selector tap, coordinate tap, and swipe use IndigoHID wh
       },
       { kind: "flushAndClose", drainMs: 60 },
     ]);
+    expect(hidConnectSpy).toHaveBeenCalledTimes(3);
 
     failHidConnect = true;
     const fallbackPhone = new IPhone(udid, true);
@@ -1953,9 +1960,9 @@ test("physical CLI open, screenshot, tap X Y, swipe, and key run 100% zero-WDA v
       await coordPhone.close();
     }
     expect(displayInfoCalls).toBe(1);
+    expect(hidConnectSpy).toHaveBeenCalledTimes(1);
     expect(hidActions).toEqual([
-      { kind: "tap", x: 0.5, y: 0.5, holdMs: 30 },
-      { kind: "flushAndClose", drainMs: 60 },
+      { kind: "tap", x: 0.5, y: 0.5, holdMs: 50 },
       {
         kind: "drag",
         startX: 100 / 414,
@@ -1965,9 +1972,7 @@ test("physical CLI open, screenshot, tap X Y, swipe, and key run 100% zero-WDA v
         steps: 12,
         durationMs: 250,
       },
-      { kind: "flushAndClose", drainMs: 60 },
       { kind: "button", name: "home" },
-      { kind: "flushAndClose", drainMs: 60 },
       { kind: "button", name: "lock" },
       { kind: "flushAndClose", drainMs: 60 },
     ]);
@@ -2063,5 +2068,535 @@ test("physical CLI open, screenshot, tap X Y, swipe, and key run 100% zero-WDA v
     captureSpy.mockRestore();
     displaySpy.mockRestore();
     hidConnectSpy.mockRestore();
+  }
+});
+
+function frameRsdPlist(xml: string): Uint8Array {
+  const body = new TextEncoder().encode(xml);
+  const out = new Uint8Array(4 + body.byteLength);
+  new DataView(out.buffer).setUint32(0, body.byteLength, false);
+  out.set(body, 4);
+  return out;
+}
+
+async function startMockAxAuditServer(
+  getFocuses: (connectionIndex: number) => Array<Record<string, unknown>>,
+): Promise<{ port: number; connections: number; stop: () => Promise<void> }> {
+  let connections = 0;
+  const sockets = new Set<import("node:net").Socket>();
+
+  const srv = createServer((socket) => {
+    sockets.add(socket);
+    socket.once("close", () => sockets.delete(socket));
+    const connIdx = connections++;
+    const focuses = getFocuses(connIdx);
+    const reader = new DtxFrameReader();
+    let rsdDone = false;
+    let rsdBuf: Uint8Array = new Uint8Array(0);
+    let focusIndex = -1;
+    let serverMessageId = 100;
+
+    const handleDtx = (bytes: Uint8Array) => {
+      for (const msg of reader.push(bytes)) {
+        if (msg.msgType === DTX_MSG_OK || msg.conversationIndex >= 1) continue;
+        if (msg.msgType !== DTX_MSG_DISPATCH || !msg.selector) continue;
+        if (msg.selector === "deviceSetAppMonitoringEnabled:") {
+          socket.write(
+            encodeDtxDispatch(
+              serverMessageId++,
+              0,
+              "deviceFrontmostAppPidDidUpdate:frontmostAppPid:",
+              [{ ObjectType: "passthrough", Value: "com.apple.Preferences" }, 101],
+              false,
+            ),
+          );
+          continue;
+        }
+        if (msg.selector === "deviceInspectorMoveWithOptions:") {
+          if (focuses.length === 0) continue;
+          focusIndex = (focusIndex + 1) % focuses.length;
+          socket.write(
+            encodeDtxDispatch(
+              serverMessageId++,
+              0,
+              "hostInspectorCurrentElementChanged:",
+              [focuses[focusIndex]],
+              false,
+            ),
+          );
+          continue;
+        }
+        if (msg.expectsReply) {
+          socket.write(
+            encodeDtxMessage({
+              identifier: msg.identifier,
+              conversationIndex: 1,
+              channelCode: msg.channelCode,
+              msgType: DTX_MSG_OK,
+            }),
+          );
+        }
+      }
+    };
+
+    socket.on("data", (chunk: Buffer) => {
+      const incoming = new Uint8Array(chunk.buffer, chunk.byteOffset, chunk.byteLength);
+      if (!rsdDone) {
+        const merged = new Uint8Array(rsdBuf.byteLength + incoming.byteLength);
+        merged.set(rsdBuf, 0);
+        merged.set(incoming, rsdBuf.byteLength);
+        rsdBuf = merged;
+        if (rsdBuf.byteLength < 4) return;
+        const len = new DataView(rsdBuf.buffer, rsdBuf.byteOffset, rsdBuf.byteLength).getUint32(
+          0,
+          false,
+        );
+        if (rsdBuf.byteLength < 4 + len) return;
+        const trailing = rsdBuf.subarray(4 + len);
+        rsdDone = true;
+
+        const rsdAck = frameRsdPlist(
+          '<?xml version="1.0" encoding="UTF-8"?><plist version="1.0"><dict><key>MessageType</key><string>RSDCheckin</string></dict></plist>',
+        );
+        const startAck = frameRsdPlist(
+          '<?xml version="1.0" encoding="UTF-8"?><plist version="1.0"><dict><key>MessageType</key><string>StartService</string></dict></plist>',
+        );
+        const caps = encodeDtxDispatch(
+          serverMessageId++,
+          0,
+          "_notifyOfPublishedCapabilities:",
+          [{ "com.apple.private.DTXConnection": 1 }],
+          true,
+        );
+        const apiVersion = encodeDtxDispatch(serverMessageId++, 0, "hostApiVersion", [], true);
+        const parts = [rsdAck, startAck, caps, apiVersion];
+        const totalBytes = parts.reduce((sum, part) => sum + part.byteLength, 0);
+        const combined = new Uint8Array(totalBytes);
+        let offset = 0;
+        for (const part of parts) {
+          combined.set(part, offset);
+          offset += part.byteLength;
+        }
+        socket.write(combined);
+        if (trailing.byteLength > 0) handleDtx(trailing);
+        return;
+      }
+      handleDtx(incoming);
+    });
+  });
+
+  await new Promise<void>((resolve, reject) => {
+    srv.once("error", reject);
+    srv.listen(0, "127.0.0.1", () => {
+      srv.off("error", reject);
+      resolve();
+    });
+  });
+  const addr = srv.address();
+  if (!addr || typeof addr === "string") throw new Error("unexpected address");
+  return {
+    port: addr.port,
+    get connections() {
+      return connections;
+    },
+    stop: async () => {
+      for (const sock of sockets) sock.destroy();
+      await new Promise<void>((resolve) => srv.close(() => resolve()));
+    },
+  };
+}
+
+test("IPhone reuses persistent HID client across commands, reconnects if closed, and closes safely", async () => {
+  const udid = "00008110-00123456789000H1";
+  process.env.AGENT_PHONE_USBMUX_SOCKET = join(cache, "missing-usbmuxd");
+  process.env.AGENT_PHONE_IOS_HID = "1";
+  process.env.AGENT_PHONE_IOS_AUTOSTART = "0";
+
+  let openState = true;
+  let connectCount = 0;
+  const events: string[] = [];
+
+  const displaySpy = spyOn(iosHid, "getDisplayInfo").mockResolvedValue({
+    nativeWidth: 828,
+    nativeHeight: 1792,
+    width: 414,
+    height: 896,
+    pointScale: 2,
+    screenOn: true,
+  });
+  const connectSpy = spyOn(iosHid, "connect").mockImplementation(async () => {
+    const id = ++connectCount;
+    openState = true;
+    events.push(`connect:${id}`);
+    const client: IosHidClient = {
+      endpoint: { host: "::1", rsdPort: 58783, indigoPort: 58901 },
+      get isOpen() {
+        return openState;
+      },
+      sendDigitizer() {},
+      sendButton() {},
+      async tap(x, y, holdMs) {
+        events.push(`tap:${id}:${x}:${y}:${holdMs}`);
+      },
+      async drag() {
+        events.push(`drag:${id}`);
+      },
+      async pressButton() {},
+      async pressHome() {
+        events.push(`home:${id}`);
+      },
+      async pressAppSwitcher() {},
+      async pressVolumeUp() {},
+      async pressVolumeDown() {},
+      async pressLock() {},
+      async flushAndClose(drainMs) {
+        openState = false;
+        events.push(`flush:${id}:${drainMs}`);
+      },
+      close() {
+        openState = false;
+        events.push(`close:${id}`);
+      },
+    };
+    return client;
+  });
+
+  try {
+    const p = new IPhone(udid, true);
+    await p.drive("tap", ["207", "448"], undefined, beforeInput);
+    await p.drive("key", ["HOME"], undefined, beforeInput);
+    // Simulate remote peer closing the persistent connection before next command.
+    openState = false;
+    await p.drive("tap", ["207", "448"], undefined, beforeInput);
+    await p.close();
+    // Second close is a safe no-op.
+    await p.close();
+
+    expect(connectCount).toBe(2);
+    expect(events).toEqual([
+      "connect:1",
+      "tap:1:0.5:0.5:50",
+      "home:1",
+      "connect:2",
+      "tap:2:0.5:0.5:50",
+      "flush:2:60",
+    ]);
+  } finally {
+    displaySpy.mockRestore();
+    connectSpy.mockRestore();
+  }
+});
+
+test("Zero-WDA state uses getLockState and getDisplayInfo without Appium, and locked phone throws device_locked", async () => {
+  const udid = "00008110-00123456789000L1";
+  process.env.AGENT_PHONE_USBMUX_SOCKET = join(cache, "missing-usbmuxd");
+  process.env.AGENT_PHONE_APPIUM_URL = "http://127.0.0.1:1";
+  process.env.AGENT_PHONE_IOS_DIRECT = "1";
+  process.env.AGENT_PHONE_IOS_HID = "1";
+  process.env.AGENT_PHONE_IOS_AUTOSTART = "0";
+
+  let lockReply:
+    | { locked: boolean; passcodeRequired: boolean; unlockedSinceBoot: boolean | null }
+    | Error = {
+    locked: false,
+    passcodeRequired: false,
+    unlockedSinceBoot: true,
+  };
+  let displayReply:
+    | {
+        nativeWidth: number;
+        nativeHeight: number;
+        width: number;
+        height: number;
+        pointScale: number;
+        screenOn: boolean | null;
+      }
+    | Error = {
+    nativeWidth: 828,
+    nativeHeight: 1792,
+    width: 414,
+    height: 896,
+    pointScale: 2,
+    screenOn: true,
+  };
+
+  const lockSpy = spyOn(iosHid, "getLockState").mockImplementation(async () => {
+    if (lockReply instanceof Error) throw lockReply;
+    return lockReply;
+  });
+  const displaySpy = spyOn(iosHid, "getDisplayInfo").mockImplementation(async () => {
+    if (displayReply instanceof Error) throw displayReply;
+    return displayReply;
+  });
+  const resolveSpy = spyOn(iosHid, "resolveEndpoint").mockRejectedValue(
+    new Error("no_ax_endpoint"),
+  );
+
+  try {
+    const p1 = new IPhone(udid, true);
+    try {
+      expect(await p1.drive("state", [], undefined, beforeInput)).toEqual({
+        screenOn: true,
+        locked: false,
+        app: null,
+        keyboard: false,
+      });
+
+      // Partial success: display fails, lock state succeeds.
+      displayReply = new Error("display_unavailable");
+      lockReply = { locked: true, passcodeRequired: true, unlockedSinceBoot: true };
+      expect(await p1.drive("state", [], undefined, beforeInput)).toEqual({
+        screenOn: null,
+        locked: true,
+        app: null,
+        keyboard: false,
+      });
+
+      // Locked phone fails with explicit device_locked instead of Appium error on ui, wait, and set-text.
+      await expect(p1.drive("ui", [], undefined, beforeInput)).rejects.toThrow(
+        "device_locked: Unlock the iPhone before sending input.",
+      );
+      await expect(p1.drive("wait", [], { text: "Settings" }, beforeInput)).rejects.toThrow(
+        "device_locked: Unlock the iPhone before sending input.",
+      );
+      await expect(p1.drive("set-text", ["hello"], undefined, beforeInput)).rejects.toThrow(
+        "device_locked: Unlock the iPhone before sending input.",
+      );
+    } finally {
+      await p1.close();
+    }
+  } finally {
+    lockSpy.mockRestore();
+    displaySpy.mockRestore();
+    resolveSpy.mockRestore();
+  }
+});
+
+test("Zero-WDA ui, find, wait, and selector tap run over CoreDevice AXAuditDaemon DTX server", async () => {
+  const udid = "00008110-00123456789000A1";
+  process.env.AGENT_PHONE_USBMUX_SOCKET = join(cache, "missing-usbmuxd");
+  process.env.AGENT_PHONE_APPIUM_URL = "http://127.0.0.1:1";
+  process.env.AGENT_PHONE_IOS_DIRECT = "1";
+  process.env.AGENT_PHONE_IOS_HID = "1";
+  process.env.AGENT_PHONE_IOS_AUTOSTART = "0";
+
+  const pe1 = new Uint8Array([1, 2, 3, 4]);
+  const pe2 = new Uint8Array([5, 6, 7, 8]);
+  const initialFocuses = [
+    {
+      ObjectType: "AXAuditInspectorFocus_v1",
+      Value: {
+        CaptionTextValue_v1: "Loading, Static text",
+        SpokenDescriptionValue_v1: "Loading screen",
+        ElementValue_v1: {
+          ObjectType: "AXAuditElement_v1",
+          Value: { PlatformElementValue_v1: pe1, AccessibilityIdentifier_v1: "loading_lbl" },
+        },
+        Frame: "{{20, 40}, {200, 30}}",
+      },
+    },
+  ];
+  const readyFocuses = [
+    {
+      ObjectType: "AXAuditInspectorFocus_v1",
+      Value: {
+        CaptionTextValue_v1: "Sign In, Button",
+        SpokenDescriptionValue_v1: "Sign In to account",
+        ElementValue_v1: {
+          ObjectType: "AXAuditElement_v1",
+          Value: { PlatformElementValue_v1: pe1, AccessibilityIdentifier_v1: "sign_in_btn" },
+        },
+        Frame: "{{100, 200}, {200, 100}}",
+        Traits: ["Button"],
+      },
+    },
+    {
+      ObjectType: "AXAuditInspectorFocus_v1",
+      Value: {
+        CaptionTextValue_v1: "Settings, Heading",
+        SpokenDescriptionValue_v1: "Settings header",
+        ElementValue_v1: {
+          ObjectType: "AXAuditElement_v1",
+          Value: { PlatformElementValue_v1: pe2, AccessibilityIdentifier_v1: "settings_hdr" },
+        },
+        Frame: "{{0, 44}, {400, 40}}",
+        Traits: ["Header"],
+      },
+    },
+  ];
+
+  // Connection 0 (first wait poll) shows Loading; connections 1+ show Sign In + Settings.
+  const axServer = await startMockAxAuditServer((connIdx) =>
+    connIdx === 0 ? initialFocuses : readyFocuses,
+  );
+
+  let resolveCalls = 0;
+  const tapCalls: Array<{ x: number; y: number; holdMs?: number }> = [];
+  const lockSpy = spyOn(iosHid, "getLockState").mockResolvedValue({
+    locked: false,
+    passcodeRequired: false,
+    unlockedSinceBoot: true,
+  });
+  const resolveSpy = spyOn(iosHid, "resolveEndpoint").mockImplementation(async (_u, options) => {
+    resolveCalls += 1;
+    // First unforced call omits axAuditPort to verify forceRefresh retry.
+    if (!options?.forceRefresh && resolveCalls === 1) {
+      return { host: "127.0.0.1", rsdPort: 58783, indigoPort: 58901 };
+    }
+    return { host: "127.0.0.1", rsdPort: 58783, indigoPort: 58901, axAuditPort: axServer.port };
+  });
+  const displaySpy = spyOn(iosHid, "getDisplayInfo").mockResolvedValue({
+    nativeWidth: 800,
+    nativeHeight: 1600,
+    width: 400,
+    height: 800,
+    pointScale: 2,
+    screenOn: true,
+  });
+  const hidConnectSpy = spyOn(iosHid, "connect").mockResolvedValue({
+    endpoint: { host: "127.0.0.1", rsdPort: 58783, indigoPort: 58901, axAuditPort: axServer.port },
+    isOpen: true,
+    sendDigitizer() {},
+    sendButton() {},
+    async tap(x, y, holdMs) {
+      tapCalls.push({ x, y, holdMs });
+    },
+    async drag() {},
+    async pressButton() {},
+    async pressHome() {},
+    async pressAppSwitcher() {},
+    async pressVolumeUp() {},
+    async pressVolumeDown() {},
+    async pressLock() {},
+    async flushAndClose() {},
+    close() {},
+  });
+
+  try {
+    const p = new IPhone(udid, true);
+    try {
+      const waited = (await p.drive("wait", [], { id: "sign_in_btn" }, beforeInput)) as {
+        ms: number;
+      };
+      expect(waited.ms).toBeGreaterThanOrEqual(0);
+      expect(resolveCalls).toBe(2);
+      expect(axServer.connections).toBe(2);
+
+      const snap = (await p.drive("ui", [], undefined, beforeInput)) as { elements: UiControl[] };
+      expect(snap.elements).toEqual([
+        {
+          text: "Sign In",
+          desc: "Sign In to account",
+          id: "sign_in_btn",
+          center: [200, 250],
+          clickable: true,
+          focused: false,
+        },
+        {
+          text: "Settings",
+          desc: "Settings header",
+          id: "settings_hdr",
+          center: [200, 64],
+          clickable: false,
+          focused: false,
+        },
+      ]);
+
+      // find matches text, desc, and id
+      expect(await p.drive("find", [], { text: "Sign In" }, beforeInput)).toMatchObject({
+        id: "sign_in_btn",
+      });
+      expect(await p.drive("find", [], { text: "Sign In to account" }, beforeInput)).toMatchObject({
+        id: "sign_in_btn",
+      });
+      await expect(p.drive("find", [], { text: "Missing" }, beforeInput)).rejects.toMatchObject({
+        message: "not_found",
+        matches: 0,
+      });
+
+      // Selector tap runs zero-WDA via AX + IndigoHID with 50ms hold.
+      const tapped = await p.drive("tap", [], { id: "sign_in_btn" }, beforeInput);
+      expect(tapped).toMatchObject({ id: "sign_in_btn", center: [200, 250] });
+      expect(tapCalls).toEqual([{ x: 0.5, y: 250 / 800, holdMs: 50 }]);
+    } finally {
+      await p.close();
+    }
+  } finally {
+    lockSpy.mockRestore();
+    resolveSpy.mockRestore();
+    displaySpy.mockRestore();
+    hidConnectSpy.mockRestore();
+    await axServer.stop();
+  }
+});
+
+test("Zero-WDA paste and open URL / --url route through CoreDevice PasteboardService and AppService", async () => {
+  const udid = "00008110-00123456789000P1";
+  process.env.AGENT_PHONE_USBMUX_SOCKET = join(cache, "missing-usbmuxd");
+  process.env.AGENT_PHONE_APPIUM_URL = "http://127.0.0.1:1";
+  process.env.AGENT_PHONE_IOS_HID = "1";
+  process.env.AGENT_PHONE_IOS_AUTOSTART = "0";
+
+  const pasted: Array<{ udid: string; text: string }> = [];
+  const launched: Array<{ udid: string; bundleId: string; fresh?: boolean; url?: string }> = [];
+
+  const pasteSpy = spyOn(iosHid, "setPasteboardText").mockImplementation(async (u, text) => {
+    pasted.push({ udid: u, text });
+  });
+  const launchSpy = spyOn(iosHid, "launchApp").mockImplementation(async (u, bundleId, options) => {
+    launched.push({ udid: u, bundleId, fresh: options?.fresh, url: options?.url });
+  });
+
+  try {
+    const p = new IPhone(udid, true);
+    try {
+      const res = await p.drive("paste", ["Café 🌅"], undefined, beforeInput);
+      expect(res).toEqual({ bytes: Buffer.byteLength("Café 🌅", "utf8") });
+      expect(pasted).toEqual([{ udid, text: "Café 🌅" }]);
+
+      await p.drive("open", ["https://example.com/hello?x=1"], undefined, beforeInput);
+      await p.drive("open", ["com.reddit.Reddit"], undefined, beforeInput, {
+        fresh: true,
+        url: "https://reddit.com/r/ios",
+      });
+      expect(launched).toEqual([
+        {
+          udid,
+          bundleId: "com.apple.mobilesafari",
+          fresh: undefined,
+          url: "https://example.com/hello?x=1",
+        },
+        {
+          udid,
+          bundleId: "com.reddit.Reddit",
+          fresh: true,
+          url: "https://reddit.com/r/ios",
+        },
+      ]);
+
+      await expect(p.drive("open", ["https://"], undefined, beforeInput)).rejects.toThrow(
+        "invalid_url",
+      );
+      await expect(
+        p.drive("open", ["com.reddit.Reddit"], undefined, beforeInput, {
+          url: "ftp://example.com",
+        }),
+      ).rejects.toThrow("invalid_url");
+    } finally {
+      await p.close();
+    }
+
+    // Simulator rejects paste cleanly.
+    const sim = new IPhone("sim-paste", false);
+    try {
+      await expect(sim.drive("paste", ["hello"], undefined, beforeInput)).rejects.toThrow(
+        "paste_requires_coredevice",
+      );
+    } finally {
+      await sim.close();
+    }
+  } finally {
+    pasteSpy.mockRestore();
+    launchSpy.mockRestore();
   }
 });

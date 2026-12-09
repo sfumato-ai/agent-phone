@@ -59,6 +59,34 @@ test("public command arguments preserve IDs, Unicode, empty fields and literal d
       ["open", ...phone, "--fresh", "--", "demo.app"],
     ],
     [
+      ["open", ...phone, "https://example.com/path?a=1&b=2"],
+      ["open", ...phone, "--", "https://example.com/path?a=1&b=2"],
+    ],
+    [
+      ["open", ...phone, "--fresh", "https://example.com"],
+      ["open", ...phone, "--fresh", "--", "https://example.com"],
+    ],
+    [
+      ["open", ...phone, "com.reddit.Reddit", "--url", "https://reddit.com/r/ios"],
+      ["open", ...phone, "--url", "https://reddit.com/r/ios", "--", "com.reddit.Reddit"],
+    ],
+    [
+      ["open", ...phone, "--fresh", "com.reddit.Reddit", "--url", "https://reddit.com/r/ios"],
+      ["open", ...phone, "--fresh", "--url", "https://reddit.com/r/ios", "--", "com.reddit.Reddit"],
+    ],
+    [
+      ["paste", ...phone, "Café 🌅"],
+      ["paste", ...phone, "--", "Café 🌅"],
+    ],
+    [
+      ["paste", ...phone, "--", "--leading-dash"],
+      ["paste", ...phone, "--", "--leading-dash"],
+    ],
+    [
+      ["paste", ...phone, ""],
+      ["paste", ...phone, "--", ""],
+    ],
+    [
       ["key", ...phone, "BACK"],
       ["key", ...phone, "--", "BACK"],
     ],
@@ -162,6 +190,8 @@ test("the executable shows help without Redis or a phone", async () => {
   const result = await call("--help");
   expect(result.status).toBe(0);
   expect(result.output).toContain("agent-phone routine run");
+  expect(result.output).toContain("open APP|URL [--fresh] [--url URL]");
+  expect(result.output).toContain("paste TEXT");
   expect(result.error).toBe("");
 });
 
@@ -182,6 +212,15 @@ test("invalid commands exit with a JSON usage error before accessing Redis", asy
     ["push", "ios:abc", "local.mp4", "@com.example.app:../secret", "--why", "review"],
     ["pull", "emu", "relative/path.mp4", "local.mp4", "--why", "review"],
     ["pull", "ios-sim:abc", "@badbundle:Documents/a.mp4", "local.mp4", "--why", "review"],
+    ["open", "emu", "https://", "--why", "review"],
+    ["open", "emu", "https://example.com", "--url", "https://other.com", "--why", "review"],
+    ["open", "emu", "com.example.app", "--url", "ftp://example.com", "--why", "review"],
+    ["open", "emu", "com.example.app", "--url", "https://example.com/a b", "--why", "review"],
+    ["open", "emu", "com.example.app", "--url", "https://example.com/\n", "--why", "review"],
+    ["paste", "emu", "--why", "review"],
+    ["paste", "emu", "hello", "--id", "field", "--why", "review"],
+    ["paste", "emu", "hello", "--url", "https://example.com", "--why", "review"],
+    ["snapshot", "emu", "--url", "https://example.com", "--why", "review"],
   ]) {
     const result = await call(...args);
     expect(result.status).toBe(2);

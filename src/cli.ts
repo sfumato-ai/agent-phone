@@ -22,13 +22,14 @@ Commands below take SERIAL and --why TASK.
   screenshot FILE.jpg          save the screen
   find LABEL | --id ID         show one matching element
   wait LABEL | --id ID         wait for a match (10 seconds)
-  open APP [--fresh]           launch an app (stop first with --fresh)
-  tap LABEL | --id ID | X Y    tap an element or a point
-  set-text TEXT [--id ID]      replace text in the selected or focused field
-  swipe X1 Y1 X2 Y2            swipe between two points (300 ms)
-  key KEY [--meta N]           send a key (HOME, BACK, LOCK, UNLOCK, WAKEUP, SLEEP, VOLUME_UP, or 0-400)
-  push LOCAL REMOTE [--scan]   push a file onto the phone (--scan updates Gallery/Photos)
-  pull REMOTE LOCAL            pull a file from the phone
+  open APP|URL [--fresh] [--url URL]  launch an app (stop first with --fresh) or open a URL
+  tap LABEL | --id ID | X Y           tap an element or a point
+  set-text TEXT [--id ID]             replace text in the selected or focused field
+  paste TEXT                          set the device clipboard text (iOS CoreDevice)
+  swipe X1 Y1 X2 Y2                   swipe between two points (300 ms)
+  key KEY [--meta N]                  send a key (HOME, BACK, LOCK, UNLOCK, WAKEUP, SLEEP, VOLUME_UP, or 0-400)
+  push LOCAL REMOTE [--scan]          push a file onto the phone (--scan updates Gallery/Photos)
+  pull REMOTE LOCAL                   pull a file from the phone
 
 Use -- before positional text starting with a dash.`;
 
@@ -59,13 +60,14 @@ export function plan(argv: string[], routine?: string): string[] {
         meta: { type: "string" },
         fresh: { type: "boolean" },
         scan: { type: "boolean" },
+        url: { type: "string" },
         local: { type: "boolean" }, // Accepted by existing USB and emulator scripts.
       },
     }),
   );
-  const { why: given, id, meta, fresh, scan } = parsed.values;
+  const { why: given, id, meta, fresh, scan, url } = parsed.values;
   const [command, serial, ...words] = parsed.positionals;
-  const noExtra = meta === undefined && !fresh && !scan;
+  const noExtra = meta === undefined && !fresh && !scan && url === undefined;
   if (
     command === "devices" &&
     serial === undefined &&
@@ -96,7 +98,7 @@ export function plan(argv: string[], routine?: string): string[] {
     return ["lease", serial, `--task=${why}`];
   }
   if (!command) throw new UsageError(help);
-  const [action, ...options] = actionArgs(command, words, { id, meta, fresh, scan }, serial);
+  const [action, ...options] = actionArgs(command, words, { id, meta, fresh, scan, url }, serial);
   return [action, serial, `--why=${why}`, ...options];
 }
 
@@ -132,17 +134,33 @@ function validateRemotePathFor(remotePath: string, serial?: string): void {
   }
 }
 
+function isValidHttpUrl(value: string): boolean {
+  if (!value || value.length > 2048 || /\s/.test(value)) return false;
+  for (let i = 0; i < value.length; i++) {
+    const code = value.charCodeAt(i);
+    if (code <= 0x1f || code === 0x7f) return false;
+  }
+  try {
+    const parsed = new URL(value);
+    return (
+      (parsed.protocol === "http:" || parsed.protocol === "https:") && parsed.hostname.length > 0
+    );
+  } catch {
+    return false;
+  }
+}
+
 function actionArgs(
   command: string,
   words: string[],
-  opts: { id?: string; meta?: string; fresh?: boolean; scan?: boolean } = {},
+  opts: { id?: string; meta?: string; fresh?: boolean; scan?: boolean; url?: string } = {},
   serial?: string,
 ): [string, ...string[]] {
-  const { id, meta, fresh, scan } = opts;
+  const { id, meta, fresh, scan, url } = opts;
   const first = words[0];
   const noId = id === undefined;
   const noMeta = meta === undefined;
-  const noExtra = noMeta && !fresh && !scan;
+  const noExtra = noMeta && !fresh && !scan && url === undefined;
 
   if (command === "swipe" || (command === "tap" && words.length === 2)) {
     const count = command === "swipe" ? 4 : 2;
@@ -161,16 +179,31 @@ function actionArgs(
     case "snapshot":
       if (words.length === 0 && noId && noExtra) return [command === "snapshot" ? "ui" : "state"];
       break;
-    case "open":
-      if (!first || !/^[A-Za-z][\w-]*(\.[\w-]+)+$/.test(first))
-        throw new UsageError("Invalid app identifier.");
-      if (words.length === 1 && noId && noMeta && !scan) {
+    case "open": {
+      if (!noId || !noMeta || scan || words.length !== 1 || !first) break;
+      if (/^https?:\/\//i.test(first)) {
+        if (url !== undefined || !isValidHttpUrl(first)) {
+          throw new UsageError("Invalid URL.");
+        }
         return fresh ? [command, "--fresh", "--", first] : [command, "--", first];
       }
-      break;
+      if (!/^[A-Za-z][\w-]*(\.[\w-]+)+$/.test(first)) {
+        throw new UsageError("Invalid app identifier.");
+      }
+      if (url !== undefined && !isValidHttpUrl(url)) {
+        throw new UsageError("Invalid --url value.");
+      }
+      return [
+        command,
+        ...(fresh ? ["--fresh"] : []),
+        ...(url !== undefined ? ["--url", url] : []),
+        "--",
+        first,
+      ];
+    }
     case "key":
       if (!first || !isValidKey(first)) throw new UsageError("Invalid key.");
-      if (words.length === 1 && noId && !fresh && !scan) {
+      if (words.length === 1 && noId && !fresh && !scan && url === undefined) {
         if (!noMeta) {
           if (!/^\d+$/.test(meta) || Number(meta) > 0x7fffffff)
             throw new UsageError("Invalid --meta modifier mask.");
@@ -183,7 +216,15 @@ function actionArgs(
       if (words.length === 1 && first && noId && noExtra) return [command, "--", first];
       break;
     case "push":
-      if (words.length === 2 && first && words[1] && noId && noMeta && !fresh) {
+      if (
+        words.length === 2 &&
+        first &&
+        words[1] &&
+        noId &&
+        noMeta &&
+        !fresh &&
+        url === undefined
+      ) {
         validateRemotePathFor(words[1], serial);
         return scan ? [command, "--scan", "--", first, words[1]] : [command, "--", first, words[1]];
       }
@@ -211,6 +252,11 @@ function actionArgs(
         return ["set-text", "--on", on, "--", first];
       }
       return ["set-text", "--", first];
+    case "paste":
+      if (noId && noExtra && words.length === 1 && first !== undefined) {
+        return ["paste", "--", first];
+      }
+      break;
   }
   throw new UsageError(help);
 }
@@ -285,6 +331,7 @@ async function run(argv: string[]): Promise<string> {
           id: { type: "string" },
           meta: { type: "string" },
           fresh: { type: "boolean" },
+          url: { type: "string" },
         },
       });
       return actionArgs(step[0], positionals, values);
