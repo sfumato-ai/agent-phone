@@ -53,6 +53,7 @@ export type ActionFlags = {
   fresh?: boolean;
   meta?: number;
   scan?: boolean;
+  url?: string;
 };
 
 export interface Phone {
@@ -272,6 +273,24 @@ export type IosHidEndpoint = {
   screenCapturePort?: number;
   deviceInfoPort?: number;
   pasteboardPort?: number;
+  axAuditPort?: number;
+};
+
+export type IosLockState = {
+  locked: boolean;
+  passcodeRequired: boolean;
+  unlockedSinceBoot: boolean | null;
+};
+
+export type IosAxElement = ParsedControl & {
+  platformElement?: Uint8Array;
+  frame?: { x: number; y: number; width: number; height: number };
+  traits?: string[];
+};
+
+export type IosAxSnapshot = {
+  elements: IosAxElement[];
+  app: string | null;
 };
 
 export type IosDisplayInfo = {
