@@ -792,6 +792,28 @@ test("CoreDevice service RPCs discover all ports once, handle launchApp, getDisp
     });
 
     displayResponse = {
+      backlightState: "activeOn",
+      displays: [
+        {
+          external: false,
+          primary: true,
+          nativeSize: [828, 1792],
+          pointScale: 2,
+          currentOrientation: "rot0",
+          backlightState: "unknown",
+        },
+      ],
+    };
+    expect(await iosHid.getDisplayInfo(udid)).toEqual({
+      nativeWidth: 828,
+      nativeHeight: 1792,
+      width: 414,
+      height: 896,
+      pointScale: 2,
+      screenOn: true,
+    });
+
+    displayResponse = {
       displays: [
         {
           external: false,
@@ -871,5 +893,358 @@ test("CoreDevice service RPCs discover all ports once, handle launchApp, getDisp
     await deviceInfoServer.stop();
     await screenCaptureServer.stop();
     await pasteboardServer.stop();
+  }
+});
+
+test("parseDisplayInfo falls back to top-level backlightState when per-display backlightState is unknown", () => {
+  expect(
+    iosHid.parseDisplayInfo({
+      backlightState: "activeOn",
+      displays: [
+        {
+          external: false,
+          primary: true,
+          nativeSize: [828, 1792],
+          pointScale: 2,
+          currentOrientation: "rot0",
+          backlightState: "unknown",
+        },
+      ],
+    }),
+  ).toEqual({
+    nativeWidth: 828,
+    nativeHeight: 1792,
+    width: 414,
+    height: 896,
+    pointScale: 2,
+    screenOn: true,
+  });
+
+  expect(
+    iosHid.parseDisplayInfo({
+      backlightState: "off",
+      displays: [
+        {
+          external: false,
+          primary: true,
+          nativeSize: [828, 1792],
+          pointScale: 2,
+          currentOrientation: "rot0",
+          backlightState: "unknown",
+        },
+      ],
+    }).screenOn,
+  ).toBe(false);
+
+  expect(
+    iosHid.parseDisplayInfo({
+      displayInfo: { backlightState: "activeOn" },
+      displays: [
+        {
+          external: false,
+          primary: true,
+          nativeSize: [828, 1792],
+          pointScale: 2,
+          currentOrientation: "rot0",
+          backlightState: "unknown",
+        },
+      ],
+    }).screenOn,
+  ).toBe(true);
+});
+
+test("parseLockState handles Apple CoreDevice XPC and devicectl JSON key variants defensively", () => {
+  expect(
+    iosHid.parseLockState({
+      isPasscodeRequired: false,
+      hasBeenUnlockedSinceBoot: true,
+    }),
+  ).toEqual({
+    locked: false,
+    passcodeRequired: false,
+    unlockedSinceBoot: true,
+  });
+
+  expect(
+    iosHid.parseLockState({
+      passcodeRequired: false,
+      unlockedSinceBoot: true,
+    }),
+  ).toEqual({
+    locked: false,
+    passcodeRequired: false,
+    unlockedSinceBoot: true,
+  });
+
+  expect(
+    iosHid.parseLockState({
+      result: {
+        passcodeRequired: true,
+        unlockedSinceBoot: false,
+      },
+    }),
+  ).toEqual({
+    locked: true,
+    passcodeRequired: true,
+    unlockedSinceBoot: false,
+  });
+
+  expect(
+    iosHid.parseLockState({
+      isPasscodeRequired: true,
+      hasBeenUnlockedSinceBoot: true,
+    }),
+  ).toEqual({
+    locked: true,
+    passcodeRequired: true,
+    unlockedSinceBoot: true,
+  });
+
+  expect(
+    iosHid.parseLockState({
+      passcodeRequired: true,
+      hasBeenUnlockedSinceBoot: false,
+    }),
+  ).toEqual({
+    locked: true,
+    passcodeRequired: true,
+    unlockedSinceBoot: false,
+  });
+
+  expect(
+    iosHid.parseLockState({
+      isLocked: true,
+      isPasscodeRequired: false,
+    }),
+  ).toEqual({
+    locked: true,
+    passcodeRequired: false,
+    unlockedSinceBoot: null,
+  });
+
+  expect(
+    iosHid.parseLockState({
+      locked: false,
+      isPasscodeRequired: true,
+    }),
+  ).toEqual({
+    locked: false,
+    passcodeRequired: true,
+    unlockedSinceBoot: null,
+  });
+
+  expect(
+    iosHid.parseLockState({
+      deviceIsLocked: true,
+    }),
+  ).toEqual({
+    locked: true,
+    passcodeRequired: false,
+    unlockedSinceBoot: null,
+  });
+
+  expect(iosHid.parseLockState({})).toEqual({
+    locked: false,
+    passcodeRequired: false,
+    unlockedSinceBoot: null,
+  });
+});
+
+test("resolveEndpoint discovers and caches axAuditPort, refreshes on forceRefresh, and supports getLockState and launchApp payloadURL", async () => {
+  const udid = "00008110-0011223344556688";
+  const indigoServer = await startMockRemoteXpcServer();
+
+  const sendXpcReply = (socket: Socket, messageId: bigint, payload: XpcDictionary) => {
+    const wrapper = iosHid.encodeXpcWrapper(payload, { messageId });
+    socket.write(buildHttp2Frame(FRAME_DATA, 0, 3, wrapper));
+  };
+
+  const appServer = await startMockRemoteXpcServer({
+    onMessage: (message, socket) => {
+      sendXpcReply(socket, message.messageId, {
+        "CoreDevice.output": { processIdentifier: iosHid.int64(9001n) },
+      });
+    },
+  });
+
+  let lockStateOutput: XpcDictionary = {
+    isPasscodeRequired: false,
+    hasBeenUnlockedSinceBoot: true,
+  };
+  const deviceInfoServer = await startMockRemoteXpcServer({
+    onMessage: (message, socket) => {
+      sendXpcReply(socket, message.messageId, {
+        "CoreDevice.output": lockStateOutput,
+      });
+    },
+  });
+
+  let advertisedAxAuditPort = 51_234;
+  let rsdHandshakes = 0;
+  const rsdServer = await startMockRemoteXpcServer({
+    sendSettingsOnAccept: true,
+    onMessage: (message, socket) => {
+      if (message.payload.MessageType !== "Handshake") return;
+      rsdHandshakes += 1;
+      sendXpcReply(socket, 0n, {
+        MessageType: "Handshake",
+        Properties: { UniqueDeviceID: udid },
+        Services: {
+          "com.apple.coredevice.hid.indigo": { Port: String(indigoServer.port) },
+          "com.apple.coredevice.appservice": { Port: String(appServer.port) },
+          "com.apple.coredevice.deviceinfo": { Port: String(deviceInfoServer.port) },
+          "com.apple.accessibility.axAuditDaemon.remoteserver.shim.remote": {
+            Port: String(advertisedAxAuditPort),
+          },
+        },
+      });
+    },
+  });
+
+  tunneldServer = Bun.serve({
+    hostname: "127.0.0.1",
+    port: 0,
+    fetch() {
+      return Response.json({
+        [udid]: [{ "tunnel-address": "::1", "tunnel-port": rsdServer.port }],
+      });
+    },
+  });
+  process.env.AGENT_PHONE_IOS_TUNNELD_URL = tunneldServer.url.href;
+
+  try {
+    const first = await iosHid.resolveEndpoint(udid);
+    expect(first).toEqual({
+      host: "::1",
+      rsdPort: rsdServer.port,
+      indigoPort: indigoServer.port,
+      appServicePort: appServer.port,
+      deviceInfoPort: deviceInfoServer.port,
+      axAuditPort: 51_234,
+    });
+    expect(rsdHandshakes).toBe(1);
+
+    const cacheFilePath = join(env.iosCacheRoot(), `hid-${udid}.json`);
+    expect(JSON.parse(await readFile(cacheFilePath, "utf8"))).toEqual(first);
+
+    advertisedAxAuditPort = 52_345;
+    const cached = await iosHid.resolveEndpoint(udid);
+    expect(cached).toEqual(first);
+    expect(rsdHandshakes).toBe(1);
+
+    const refreshed = await iosHid.resolveEndpoint(udid, { forceRefresh: true });
+    expect(refreshed.axAuditPort).toBe(52_345);
+    expect(rsdHandshakes).toBe(2);
+    expect(JSON.parse(await readFile(cacheFilePath, "utf8"))).toEqual(refreshed);
+
+    let devicectlCalls = 0;
+    expect(
+      await iosHid.getLockState(udid, undefined, {
+        devicectlRunner: async (targetUdid) => {
+          devicectlCalls += 1;
+          expect(targetUdid).toBe(udid);
+          return {
+            result: {
+              passcodeRequired: false,
+              unlockedSinceBoot: true,
+            },
+          };
+        },
+      }),
+    ).toEqual({
+      locked: false,
+      passcodeRequired: false,
+      unlockedSinceBoot: true,
+    });
+    expect(devicectlCalls).toBe(1);
+    expect(deviceInfoServer.receivedMessages).toHaveLength(0);
+
+    // When devicectl is unavailable (e.g. Linux), getLockState falls back to RemoteXPC
+    const unavailableDevicectl = async () => null;
+    expect(
+      await iosHid.getLockState(udid, undefined, { devicectlRunner: unavailableDevicectl }),
+    ).toEqual({
+      locked: false,
+      passcodeRequired: false,
+      unlockedSinceBoot: true,
+    });
+    expect(deviceInfoServer.receivedMessages).toHaveLength(1);
+    expect(deviceInfoServer.receivedMessages[0]?.payload["CoreDevice.featureIdentifier"]).toBe(
+      "com.apple.coredevice.feature.getlockstate",
+    );
+    expect(deviceInfoServer.receivedMessages[0]?.payload["CoreDevice.actionIdentifier"]).toBe(
+      "com.apple.coredevice.action.lockstate",
+    );
+    expect(deviceInfoServer.receivedMessages[0]?.payload["CoreDevice.input"]).toEqual({});
+
+    lockStateOutput = {
+      isPasscodeRequired: true,
+      hasBeenUnlockedSinceBoot: false,
+    };
+    expect(
+      await iosHid.getLockState(udid, undefined, { devicectlRunner: unavailableDevicectl }),
+    ).toEqual({
+      locked: true,
+      passcodeRequired: true,
+      unlockedSinceBoot: false,
+    });
+    expect(rsdHandshakes).toBe(2);
+
+    await iosHid.launchApp(udid, "com.apple.mobilesafari", {
+      url: "https://example.com/deep?x=1",
+    });
+    await iosHid.launchApp(udid, "com.apple.Preferences");
+    expect(appServer.receivedMessages).toHaveLength(2);
+
+    const withUrlInput = appServer.receivedMessages[0]?.payload[
+      "CoreDevice.input"
+    ] as XpcDictionary;
+    const withUrlOptions = withUrlInput.options as XpcDictionary;
+    expect(withUrlOptions.payloadURL).toEqual({ relative: "https://example.com/deep?x=1" });
+    expect(withUrlOptions.terminateExisting).toBe(false);
+
+    const withoutUrlInput = appServer.receivedMessages[1]?.payload[
+      "CoreDevice.input"
+    ] as XpcDictionary;
+    const withoutUrlOptions = withoutUrlInput.options as XpcDictionary;
+    expect("payloadURL" in withoutUrlOptions).toBe(false);
+    expect(withoutUrlOptions.terminateExisting).toBe(false);
+  } finally {
+    await rsdServer.stop();
+    await indigoServer.stop();
+    await appServer.stop();
+    await deviceInfoServer.stop();
+  }
+});
+
+test("IndigoHidClient.tap uses 50ms default hold duration and honors explicit holdMs override", async () => {
+  const indigoServer = await startMockRemoteXpcServer();
+
+  try {
+    const client = await iosHid.connectEndpoint({
+      host: "::1",
+      rsdPort: 58783,
+      indigoPort: indigoServer.port,
+    });
+
+    const defaultStart = performance.now();
+    await client.tap(0.5, 0.25);
+    const defaultElapsed = performance.now() - defaultStart;
+    expect(defaultElapsed).toBeGreaterThanOrEqual(40);
+
+    await client.tap(0.2, 0.8, 0);
+
+    await waitFor(() => indigoServer.receivedMessages.length === 4);
+    expect(indigoServer.receivedMessages.map((entry) => entry.payload)).toEqual([
+      iosHid.buildDigitizerEvent(0.5, 0.25, "start"),
+      iosHid.buildDigitizerEvent(0.5, 0.25, "end"),
+      iosHid.buildDigitizerEvent(0.2, 0.8, "start"),
+      iosHid.buildDigitizerEvent(0.2, 0.8, "end"),
+    ]);
+
+    await client.flushAndClose();
+    expect(client.isOpen).toBe(false);
+  } finally {
+    await indigoServer.stop();
   }
 });

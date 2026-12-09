@@ -2,9 +2,10 @@ import { execFile } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { mkdir, mkdtemp, readFile, rename, rm, writeFile } from "node:fs/promises";
 import { createConnection, type Socket } from "node:net";
-import { networkInterfaces } from "node:os";
+import { networkInterfaces, tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { promisify } from "node:util";
+import * as appleDevices from "./apple-devices";
 import * as env from "./env";
 import type {
   IosDisplayInfo,
@@ -14,6 +15,7 @@ import type {
   IosHidDragOptions,
   IosHidEdge,
   IosHidEndpoint,
+  IosLockState,
   IosScreenCaptureClient,
   RemotectlDevice,
   RemotectlDumpstate,
@@ -85,9 +87,12 @@ const APP_SERVICE_NAME = "com.apple.coredevice.appservice";
 const SCREEN_CAPTURE_SERVICE_NAME = "com.apple.coredevice.screencaptureservice";
 const DEVICE_INFO_SERVICE_NAME = "com.apple.coredevice.deviceinfo";
 const PASTEBOARD_SERVICE_NAME = "com.apple.coredevice.pasteboardservice";
+const AX_AUDIT_SERVICE_NAME = "com.apple.accessibility.axAuditDaemon.remoteserver.shim.remote";
 
 const LAUNCH_APP_FEATURE = "com.apple.coredevice.feature.launchapplication";
 const GET_DISPLAY_INFO_FEATURE = "com.apple.coredevice.feature.getdisplayinfo";
+const GET_LOCK_STATE_FEATURE = "com.apple.coredevice.feature.getlockstate";
+const GET_LOCK_STATE_ACTION = "com.apple.coredevice.action.lockstate";
 const CAPTURE_SCREENSHOT_FEATURE = "com.apple.coredevice.feature.capturescreenshot";
 const CAPTURE_SCREENSHOT_ACTION = "com.apple.coredevice.action.capturescreenshot";
 
@@ -1245,7 +1250,7 @@ class IndigoHidClient implements IosHidClient {
   async tap(
     normalizedX: number,
     normalizedY: number,
-    holdMs = 30,
+    holdMs = 50,
     signal?: AbortSignal,
   ): Promise<void> {
     this.sendDigitizer(normalizedX, normalizedY, "start");
@@ -1501,6 +1506,7 @@ async function readCachedEndpoint(udid: string): Promise<IosHidEndpoint | undefi
           : {}),
         ...(isValidPort(parsed.deviceInfoPort) ? { deviceInfoPort: parsed.deviceInfoPort } : {}),
         ...(isValidPort(parsed.pasteboardPort) ? { pasteboardPort: parsed.pasteboardPort } : {}),
+        ...(isValidPort(parsed.axAuditPort) ? { axAuditPort: parsed.axAuditPort } : {}),
       };
     }
   } catch {}
@@ -1753,6 +1759,7 @@ async function probeRsd(
     const screenCapturePort = servicePort(SCREEN_CAPTURE_SERVICE_NAME);
     const deviceInfoPort = servicePort(DEVICE_INFO_SERVICE_NAME);
     const pasteboardPort = servicePort(PASTEBOARD_SERVICE_NAME);
+    const axAuditPort = servicePort(AX_AUDIT_SERVICE_NAME);
     return {
       matchedDevice: true,
       endpoint: {
@@ -1763,6 +1770,7 @@ async function probeRsd(
         ...(screenCapturePort !== undefined ? { screenCapturePort } : {}),
         ...(deviceInfoPort !== undefined ? { deviceInfoPort } : {}),
         ...(pasteboardPort !== undefined ? { pasteboardPort } : {}),
+        ...(axAuditPort !== undefined ? { axAuditPort } : {}),
       },
     };
   } catch {
@@ -1941,6 +1949,24 @@ async function discoverEndpoint(udid: string, signal?: AbortSignal): Promise<Ios
   }
 
   throw new Error(`Indigo HID service not found for ${udid}.`);
+}
+
+export async function resolveEndpoint(
+  udid: string,
+  options?: { forceRefresh?: boolean; signal?: AbortSignal },
+): Promise<IosHidEndpoint> {
+  const signal = options?.signal;
+  if (signal?.aborted) throw new Error("hid_aborted");
+
+  if (!options?.forceRefresh) {
+    const cached = await readCachedEndpoint(udid);
+    if (cached) return cached;
+  }
+
+  const endpoint = await discoverEndpoint(udid, signal);
+  await writeCachedEndpoint(udid, endpoint);
+  if (signal?.aborted) throw new Error("hid_aborted");
+  return endpoint;
 }
 
 export async function connectEndpoint(
@@ -2163,7 +2189,7 @@ async function invokeCoreDevice(
 export async function launchApp(
   udid: string,
   bundleId: string,
-  options?: { fresh?: boolean; signal?: AbortSignal },
+  options?: { fresh?: boolean; url?: string; signal?: AbortSignal },
 ): Promise<void> {
   await withServiceChannel(
     udid,
@@ -2182,6 +2208,7 @@ export async function launchApp(
             standardIOUsesPseudoterminals: true,
             startStopped: false,
             terminateExisting: Boolean(options?.fresh),
+            ...(options?.url ? { payloadURL: { relative: options.url } } : {}),
             user: { shortName: "mobile" },
             platformSpecificOptions: EMPTY_XML_PLIST_BYTES,
           },
@@ -2236,7 +2263,7 @@ function parseBacklightScreenOn(backlightState: XpcValue | undefined): boolean |
   return null;
 }
 
-function parseDisplayInfo(output: XpcDictionary): IosDisplayInfo {
+export function parseDisplayInfo(output: XpcDictionary): IosDisplayInfo {
   let display: XpcDictionary | undefined;
   if (Array.isArray(output.displays)) {
     const displays = output.displays
@@ -2265,14 +2292,117 @@ function parseDisplayInfo(output: XpcDictionary): IosDisplayInfo {
   const rawScale =
     extractXpcNumber(display.pointScale) ?? extractXpcNumber(currentMode?.preferredUIScale);
   const pointScale = rawScale !== undefined && rawScale > 0 ? rawScale : 2;
+  const displayInfoDict = asXpcDictionary(output.displayInfo);
   return {
     nativeWidth,
     nativeHeight,
     width: Math.max(1, Math.round(nativeWidth / pointScale)),
     height: Math.max(1, Math.round(nativeHeight / pointScale)),
     pointScale,
-    screenOn: parseBacklightScreenOn(display.backlightState),
+    screenOn:
+      parseBacklightScreenOn(display.backlightState) ??
+      parseBacklightScreenOn(output.backlightState) ??
+      parseBacklightScreenOn(displayInfoDict?.backlightState),
   };
+}
+
+export function parseLockState(output: XpcDictionary | Record<string, unknown>): IosLockState {
+  const source =
+    typeof output.result === "object" &&
+    output.result !== null &&
+    !Array.isArray(output.result) &&
+    !(output.result instanceof Uint8Array)
+      ? (output.result as Record<string, unknown>)
+      : output;
+  const passcodeRequired = Boolean(source.isPasscodeRequired ?? source.passcodeRequired ?? false);
+  const locked = Boolean(
+    source.isLocked ?? source.locked ?? source.deviceIsLocked ?? passcodeRequired,
+  );
+  const rawUnlockedSinceBoot = source.hasBeenUnlockedSinceBoot ?? source.unlockedSinceBoot;
+  const unlockedSinceBoot = typeof rawUnlockedSinceBoot === "boolean" ? rawUnlockedSinceBoot : null;
+  return { locked, passcodeRequired, unlockedSinceBoot };
+}
+
+export type DevicectlLockStateRunner = (
+  udid: string,
+  signal?: AbortSignal,
+) => Promise<Record<string, unknown> | null>;
+
+async function runDevicectlLockState(
+  udid: string,
+  signal?: AbortSignal,
+): Promise<Record<string, unknown> | null> {
+  if (process.platform !== "darwin") return null;
+  if (signal?.aborted) throw new Error("hid_aborted");
+  const directory = await appleDevices.developerDirectory().catch(() => undefined);
+  if (!directory) return null;
+  if (signal?.aborted) throw new Error("hid_aborted");
+
+  const temp = await mkdtemp(join(tmpdir(), "agent-phone-lockstate-"));
+  const outputPath = join(temp, "lock-state.json");
+  try {
+    await execFileAsync(
+      "xcrun",
+      [
+        "devicectl",
+        "device",
+        "info",
+        "lockState",
+        "--device",
+        udid,
+        "--quiet",
+        "--json-output",
+        outputPath,
+      ],
+      {
+        env: env.withDeveloperDir(directory),
+        timeout: COREDEVICE_RPC_TIMEOUT_MS,
+        signal,
+      },
+    );
+    const parsed: unknown = JSON.parse(await readFile(outputPath, "utf8"));
+    if (typeof parsed === "object" && parsed !== null && !Array.isArray(parsed)) {
+      return parsed as Record<string, unknown>;
+    }
+    return null;
+  } catch (error) {
+    if (signal?.aborted) throw new Error("hid_aborted");
+    const code = (error as NodeJS.ErrnoException | undefined)?.code;
+    if (code === "ENOENT") return null;
+    throw error;
+  } finally {
+    await rm(temp, { recursive: true, force: true });
+  }
+}
+
+export async function getLockState(
+  udid: string,
+  signal?: AbortSignal,
+  options?: { devicectlRunner?: DevicectlLockStateRunner },
+): Promise<IosLockState> {
+  if (signal?.aborted) throw new Error("hid_aborted");
+  const runner = options?.devicectlRunner ?? runDevicectlLockState;
+  const devicectlReport = await runner(udid, signal);
+  if (devicectlReport !== null) {
+    return parseLockState(devicectlReport);
+  }
+  return withServiceChannel(
+    udid,
+    (endpoint) => endpoint.deviceInfoPort,
+    DEVICE_INFO_SERVICE_NAME,
+    signal,
+    async (channel) => {
+      const output = await invokeCoreDevice(
+        channel,
+        GET_LOCK_STATE_FEATURE,
+        {},
+        GET_LOCK_STATE_ACTION,
+        COREDEVICE_RPC_TIMEOUT_MS,
+        signal,
+      );
+      return parseLockState(output);
+    },
+  );
 }
 
 export async function getDisplayInfo(udid: string, signal?: AbortSignal): Promise<IosDisplayInfo> {
