@@ -49,20 +49,20 @@ When WebDriverAgent is enabled, warm iOS CLI commands and `watch` connect direct
 
 ## Open Settings and check the result
 
-Set `AGENT_PHONE_OWNER` to a distinct label for each agent or operator. It defaults to the host account when unset. Run `./agent-phone devices`, then replace `SERIAL` and `APP` for your target. Use `com.android.settings` on Android, or `com.apple.Preferences` on an `ios-sim:<UDID>` or `ios:<UDID>` device.
+Set `AGENT_PHONE_OWNER` to a distinct label for each agent or operator. It defaults to the host account when unset. Run `agent-phone devices`, then replace `SERIAL` and `APP` for your target. Use `com.android.settings` on Android, or `com.apple.Preferences` on an `ios-sim:<UDID>` or `ios:<UDID>` device.
 
 ```sh
 export AGENT_PHONE_OWNER=codex
 SERIAL=emulator-5554
 APP=com.android.settings   # Use com.apple.Preferences on iOS
-./agent-phone lease "$SERIAL" --why "Explore Settings"
-./agent-phone open "$SERIAL" "$APP" --why "Open Settings"
-./agent-phone state "$SERIAL" --why "Check which app is in the foreground"
-./agent-phone snapshot "$SERIAL" --why "Read the controls on screen"
-./agent-phone release "$SERIAL"
+agent-phone lease "$SERIAL" --why "Explore Settings"
+agent-phone open "$SERIAL" "$APP" --why "Open Settings"
+agent-phone state "$SERIAL" --why "Check screen, lock, and foreground app"
+agent-phone snapshot "$SERIAL" --why "Read the controls on screen"
+agent-phone release "$SERIAL"
 ```
 
-When Settings is in the foreground, `state` reports `com.android.settings` on Android or `com.apple.Preferences` on iOS in `answer.app`. Use the labels and IDs from `snapshot` to choose what to tap next.
+When Settings is in the foreground, `state` reports `com.android.settings` on Android, or `com.apple.Preferences` on iOS when WebDriverAgent is active. In zero-WDA CoreDevice mode on iOS, `state` reports `screenOn` and `locked` with `app: null`. Use the labels and IDs from `snapshot` to choose what to tap next.
 
 ## Manage devices, files, watch, and routines
 
@@ -70,20 +70,20 @@ When Settings is in the foreground, `state` reports `com.android.settings` on An
 
 - On Android, `key SERIAL WAKEUP|SLEEP|POWER|VOLUME_UP|VOLUME_DOWN|BACK|HOME|RECENTS|DEL|TAB|ESCAPE|0-400 [--meta N]` sends keycodes through UIAutomator2 (`pressKeyCode`). On iOS, `key` supports `HOME`, `VOLUME_UP`, `VOLUME_DOWN`, `WAKEUP`, and `SLEEP`, accepts `LOCK` and `UNLOCK` as aliases, and rejects `--meta`. On both platforms, `open SERIAL APP [--fresh] [--url URL]` launches an app with an optional stop and deep link, and `open SERIAL URL [--fresh]` opens an HTTP or HTTPS URL. On CoreDevice iOS, `paste SERIAL TEXT` sets the device clipboard.
 - On Android, `push SERIAL LOCAL REMOTE [--scan]` and `pull SERIAL REMOTE LOCAL` stream bytes over native ADB `sync:` under the device lease and lock, and `--scan` broadcasts `MEDIA_SCANNER_SCAN_FILE`. On iOS, `push` and `pull` transfer files through Appium with an absolute path or `@bundle.id:path`, and `push --scan` imports media into Photos on an iPhone Simulator with `xcrun simctl addmedia`.
-- `./agent-phone watch [SERIAL] [--port 8039]` starts a local browser viewer for Android and iOS. Android devices stream 60 FPS H.264 through `scrcpy-server` v3.3.1 without `UiAutomation` conflicts against `u2.jar`. On macOS, wired USB iPhones stream 60 FPS hardware H.264 through CoreMediaIO and fall back to WebDriverAgent MJPEG, CoreDevice PNG frames, and JPEG screenshots. On Linux, wired USB iPhones stream CoreDevice PNG frames without WebDriverAgent (or WebDriverAgent MJPEG when running). Set `AGENT_PHONE_IOS_CAPTURE=0` to disable CoreMediaIO. iPhone Simulators stream WebDriverAgent MJPEG and fall back to JPEG screenshots. Watch live while an agent runs, or click Take control to acquire the Redis lease and send touch, live 60 Hz drag, scroll, paste, and hardware keys. On physical iOS 17+ devices, live touch, drag, scroll, `HOME`, `RECENTS`, volume, lock, and `paste` run directly over CoreDevice Indigo HID and Pasteboard with automatic fallback to WebDriverAgent. In the browser viewer on iOS, `BACK` taps the navigation bar back button when WebDriverAgent is active or runs a left-edge swipe back, `HOME` and bottom-edge upward swipes open the Home screen, and `RECENTS` opens the App Switcher.
+- `agent-phone watch [SERIAL] [--port 8039]` starts a local browser viewer for Android and iOS. Android devices stream 60 FPS H.264 through `scrcpy-server` v3.3.1 without `UiAutomation` conflicts against `u2.jar`. On macOS, wired USB iPhones stream 60 FPS hardware H.264 through CoreMediaIO and fall back to WebDriverAgent MJPEG, CoreDevice PNG frames, and JPEG screenshots. On Linux, wired USB iPhones stream CoreDevice PNG frames without WebDriverAgent (or WebDriverAgent MJPEG when running). Set `AGENT_PHONE_IOS_CAPTURE=0` to disable CoreMediaIO. iPhone Simulators stream WebDriverAgent MJPEG and fall back to JPEG screenshots. Watch live while an agent runs, or click Take control to acquire the Redis lease and send touch, live 60 Hz drag, scroll, paste, and hardware keys. On physical iOS 17+ devices, live touch, drag, scroll, `HOME`, `RECENTS`, volume, lock, and `paste` run directly over CoreDevice Indigo HID and Pasteboard with automatic fallback to WebDriverAgent. In the browser viewer on iOS, `BACK` taps the navigation bar back button when WebDriverAgent is active or runs a left-edge swipe back, `HOME` and bottom-edge upward swipes open the Home screen, and `RECENTS` opens the App Switcher.
 
 A routine is a JSON array of CLI steps. See [routines/check-settings.json](routines/check-settings.json) for Android and [routines/check-ios-settings.json](routines/check-ios-settings.json) for iOS. Start on the main Settings screen and adapt any control ID for your device.
 
 ```sh
-./agent-phone routine save check-settings routines/check-settings.json
-./agent-phone routine list
-./agent-phone routine show check-settings
-./agent-phone lease "$SERIAL" --why "Check Settings"
-./agent-phone routine run check-settings "$SERIAL" --why "Verify the Settings screen"
-./agent-phone history "$SERIAL"
-./agent-phone release "$SERIAL"
+agent-phone routine save check-settings routines/check-settings.json
+agent-phone routine list
+agent-phone routine show check-settings
+agent-phone lease "$SERIAL" --why "Check Settings"
+agent-phone routine run check-settings "$SERIAL" --why "Verify the Settings screen"
+agent-phone history "$SERIAL"
+agent-phone release "$SERIAL"
 ```
 
 A run returns its ID, completed step count, and last result. The first failed step stops the run.
 
-Run `./agent-phone --help` for the full command list. Codex and Claude Code use the [agent instructions](AGENTS.md).
+Run `agent-phone --help` for the full command list. Codex and Claude Code use the [agent instructions](AGENTS.md).
