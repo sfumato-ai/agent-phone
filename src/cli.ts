@@ -1,5 +1,6 @@
 #!/usr/bin/env bun
 import { parseArgs } from "node:util";
+import pkg from "../package.json";
 import * as adb from "./adb";
 import { resolveKey } from "./android";
 import { isValidHttpUrl, parseDeviceTarget } from "./devices";
@@ -15,6 +16,7 @@ agent-phone history SERIAL
 agent-phone watch [SERIAL] [--port 8039] [--host 127.0.0.1]
 agent-phone routine save NAME FILE.json | list | show NAME
 agent-phone routine run NAME SERIAL --why TASK
+agent-phone --version
 
 Commands below take SERIAL and --why TASK.
   state                        active app, screen/lock and keyboard
@@ -281,7 +283,12 @@ async function runWatch(argv: string[]): Promise<void> {
 }
 
 async function run(argv: string[]): Promise<string> {
-  if (!argv.length || (argv.length === 1 && argv[0] === "--help")) return help + "\n";
+  if (!argv.length || (argv.length === 1 && (argv[0] === "--help" || argv[0] === "-h"))) {
+    return `${help}\n`;
+  }
+  if (argv.length === 1 && (argv[0] === "--version" || argv[0] === "-v")) {
+    return `${pkg.version}\n`;
+  }
   if (argv[0] === "watch") {
     await runWatch(argv.slice(1));
     return "";

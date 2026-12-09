@@ -1,16 +1,51 @@
 {
   "name": "agent-phone",
-  "version": "0.2.0",
-  "private": true,
+  "version": "0.3.0",
+  "description": "TypeScript CLI for coding agents to control Android and iOS devices",
+  "license": "Apache-2.0",
   "type": "module",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/sfumato-ai/agent-phone.git"
+  },
+  "homepage": "https://github.com/sfumato-ai/agent-phone#readme",
+  "bugs": {
+    "url": "https://github.com/sfumato-ai/agent-phone/issues"
+  },
+  "keywords": [
+    "ai",
+    "agent",
+    "android",
+    "ios",
+    "adb",
+    "coredevice",
+    "cli",
+    "mobile",
+    "automation"
+  ],
   "bin": {
     "agent-phone": "./src/cli.ts"
+  },
+  "files": [
+    "src",
+    "web",
+    "routines",
+    "AGENTS.md",
+    "README.md",
+    "LICENSE"
+  ],
+  "engines": {
+    "bun": ">=1.2.0"
+  },
+  "publishConfig": {
+    "access": "public"
   },
   "scripts": {
     "test": "bun test",
     "lint": "biome check .",
     "format": "biome check --write .",
-    "check": "biome check . && tsc --noEmit && bun test"
+    "check": "biome check . && tsc --noEmit && bun test",
+    "prepublishOnly": "bun run check"
   },
   "devDependencies": {
     "@biomejs/biome": "^2.6.9",

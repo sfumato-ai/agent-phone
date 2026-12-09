@@ -186,13 +186,23 @@ test("public command arguments preserve IDs, Unicode, empty fields and literal d
   for (const [args, expected] of cases) expect(plan(args)).toEqual(expected);
 });
 
-test("the executable shows help without Redis or a phone", async () => {
+test("the executable shows help and version without Redis or a phone", async () => {
   const result = await call("--help");
   expect(result.status).toBe(0);
   expect(result.output).toContain("agent-phone routine run");
   expect(result.output).toContain("open APP|URL [--fresh] [--url URL]");
   expect(result.output).toContain("paste TEXT");
+  expect(result.output).toContain("agent-phone --version");
   expect(result.error).toBe("");
+
+  const expectedVersion = (await Bun.file(join(import.meta.dir, "../package.json")).json())
+    .version as string;
+  for (const flag of ["--version", "-v"]) {
+    const versionResult = await call(flag);
+    expect(versionResult.status).toBe(0);
+    expect(versionResult.output.trim()).toBe(expectedVersion);
+    expect(versionResult.error).toBe("");
+  }
 });
 
 test("invalid commands exit with a JSON usage error before accessing Redis", async () => {
