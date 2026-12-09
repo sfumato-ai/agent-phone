@@ -9,7 +9,6 @@ interface Devices {
 
 const local: Devices = { listDevices: listAllDevices, phone: createPhone };
 
-// Saved routines use these same argument arrays. Text after "--" is always literal.
 function actionOptions(options: string[]) {
   const split = options.indexOf("--");
   const rawFlags = split < 0 ? options : options.slice(0, split);
@@ -23,6 +22,7 @@ function actionOptions(options: string[]) {
     else if (flag === "--fresh") flags.fresh = true;
     else if (flag === "--scan") flags.scan = true;
     else if (flag === "--meta") flags.meta = Number(rawFlags[++i]);
+    else if (flag === "--url") flags.url = rawFlags[++i];
   }
   return { words, selector, flags };
 }

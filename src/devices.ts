@@ -6,6 +6,22 @@ import { IPhone } from "./ios";
 import type { DeviceInfo, DeviceTarget, Phone } from "./types";
 import * as usbmux from "./usbmux";
 
+export function isValidHttpUrl(value: string): boolean {
+  if (!value || value.length > 2048 || /[\s"'`\\]/.test(value)) return false;
+  for (let i = 0; i < value.length; i++) {
+    const code = value.charCodeAt(i);
+    if (code <= 0x1f || code === 0x7f) return false;
+  }
+  try {
+    const parsed = new URL(value);
+    return (
+      (parsed.protocol === "http:" || parsed.protocol === "https:") && parsed.hostname.length > 0
+    );
+  } catch {
+    return false;
+  }
+}
+
 export function parseDeviceTarget(serial: string): DeviceTarget {
   if (serial.startsWith("ios-sim:")) {
     return {

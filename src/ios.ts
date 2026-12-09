@@ -15,7 +15,9 @@ import { dirname, join, resolve } from "node:path";
 import { promisify } from "node:util";
 import { SaxesParser } from "saxes";
 import * as appleDevices from "./apple-devices";
+import { isValidHttpUrl } from "./devices";
 import * as env from "./env";
+import * as iosAx from "./ios-ax";
 import * as iosHid from "./ios-hid";
 import type {
   ActionFlags,
@@ -239,7 +241,8 @@ function matchesSelector(control: ParsedControl, selector?: Selector): boolean {
   if (
     selector?.text !== undefined &&
     control.text !== selector.text &&
-    control.rawLabel !== selector.text
+    control.rawLabel !== selector.text &&
+    (!control.desc || control.desc !== selector.text)
   ) {
     return false;
   }
@@ -730,6 +733,7 @@ export async function openMjpegSocket(
 export class IPhone implements Phone {
   private session?: Promise<IosSession>;
   private appiumSession?: Promise<AppiumSession>;
+  private hidClient?: Promise<IosHidClient>;
   private screenPoints?: { width: number; height: number };
 
   constructor(
@@ -739,6 +743,136 @@ export class IPhone implements Phone {
 
   private hidEnabled(): boolean {
     return this.physical && env.iosHidEnabled();
+  }
+
+  private async ensureHidClient(): Promise<IosHidClient> {
+    if (this.hidClient) {
+      try {
+        const existing = await this.hidClient;
+        if (existing.isOpen) return existing;
+      } catch {}
+      this.hidClient = undefined;
+    }
+    const pending = iosHid.connect(this.udid);
+    this.hidClient = pending;
+    try {
+      return await pending;
+    } catch (error) {
+      if (this.hidClient === pending) {
+        this.hidClient = undefined;
+      }
+      throw error;
+    }
+  }
+
+  private dropHidClient(client: IosHidClient): void {
+    client.close();
+    this.hidClient = undefined;
+  }
+
+  private async checkDeviceLocked(): Promise<void> {
+    if (!this.hidEnabled()) return;
+    const lock = await iosHid.getLockState(this.udid).catch(() => undefined);
+    if (lock?.locked || lock?.passcodeRequired) {
+      throw new Error("device_locked: Unlock the iPhone before sending input.");
+    }
+  }
+
+  private async tryDirectSession(): Promise<DirectSession | undefined> {
+    if (this.session) {
+      try {
+        const existing = await this.session;
+        return existing.kind === "direct" ? existing : undefined;
+      } catch {
+        return undefined;
+      }
+    }
+    if (!env.iosDirectEnabled()) return undefined;
+    try {
+      const direct = await this.startDirect();
+      this.session = Promise.resolve(direct);
+      return direct;
+    } catch {
+      return undefined;
+    }
+  }
+
+  private async resolveAxEndpoint(
+    forceRefresh = false,
+  ): Promise<{ host: string; port: number; refreshed: boolean } | undefined> {
+    if (!this.hidEnabled()) return undefined;
+    try {
+      let refreshed = forceRefresh;
+      let endpoint = await iosHid.resolveEndpoint(this.udid, { forceRefresh });
+      if (!endpoint.axAuditPort && !forceRefresh) {
+        refreshed = true;
+        endpoint = await iosHid.resolveEndpoint(this.udid, { forceRefresh: true });
+      }
+      if (!endpoint.axAuditPort) return undefined;
+      return { host: endpoint.host, port: endpoint.axAuditPort, refreshed };
+    } catch {
+      return undefined;
+    }
+  }
+
+  private async coreDeviceAxControls(
+    selector?: Selector,
+    knownEndpoint?: { host: string; port: number },
+  ): Promise<ParsedControl[] | undefined> {
+    if (!this.hidEnabled()) return undefined;
+    const readOnce = async (host: string, port: number): Promise<ParsedControl[]> => {
+      const ax = await iosAx.connectAxAudit(host, port);
+      try {
+        const snapshot = await ax.snapshot();
+        return snapshot.elements.filter((control) => matchesSelector(control, selector));
+      } finally {
+        ax.close();
+      }
+    };
+
+    if (knownEndpoint) {
+      try {
+        return await readOnce(knownEndpoint.host, knownEndpoint.port);
+      } catch {
+        return undefined;
+      }
+    }
+
+    const endpoint = await this.resolveAxEndpoint();
+    if (!endpoint) return undefined;
+
+    try {
+      return await readOnce(endpoint.host, endpoint.port);
+    } catch {
+      if (endpoint.refreshed) return undefined;
+      const fresh = await this.resolveAxEndpoint(true);
+      if (!fresh) return undefined;
+      try {
+        return await readOnce(fresh.host, fresh.port);
+      } catch {
+        return undefined;
+      }
+    }
+  }
+
+  private async tapPointWithHid(
+    x: number,
+    y: number,
+    beforeInput?: () => Promise<void>,
+  ): Promise<boolean> {
+    if (!this.hidEnabled()) return false;
+    const points = await this.resolveHidScreenPoints();
+    if (!points) return false;
+    const client = await this.ensureHidClient().catch(() => undefined);
+    if (!client) return false;
+    if (beforeInput) await beforeInput();
+    try {
+      await client.tap(x / points.width, y / points.height, 50);
+      return true;
+    } catch {
+      this.dropHidClient(client);
+      return false;
+    }
   }
 
   private async resolveHidScreenPoints(): Promise<{ width: number; height: number } | undefined> {
@@ -848,16 +982,24 @@ export class IPhone implements Phone {
         } catch {}
       }
     }
+    await this.checkDeviceLocked();
     return this.startAppium();
   }
 
   async close(): Promise<void> {
+    const hid = this.hidClient ? await this.hidClient.catch(() => undefined) : undefined;
     const primary = this.session ? await this.session.catch(() => undefined) : undefined;
     const fallback = this.appiumSession
       ? await this.appiumSession.catch(() => undefined)
       : undefined;
+    this.hidClient = undefined;
     this.session = undefined;
     this.appiumSession = undefined;
+    if (hid) {
+      await hid.flushAndClose(60).catch(() => {
+        hid.close();
+      });
+    }
     if (primary?.kind === "direct") {
       disconnectDirectTransport(primary.client);
     } else if (primary?.kind === "appium") {
@@ -1052,31 +1194,31 @@ export class IPhone implements Phone {
     }
   }
 
-  private async runOneShotHid(action: (client: IosHidClient) => Promise<void>): Promise<boolean> {
-    let client: IosHidClient | undefined;
-    try {
-      client = await iosHid.connect(this.udid);
-      await action(client);
-      await client.flushAndClose(60);
-      return true;
-    } catch {
-      client?.close();
-      return false;
-    }
-  }
-
-  private async launchWdaApp(session: IosSession, bundleId: string, fresh: boolean): Promise<void> {
+  private async launchWdaApp(
+    session: IosSession,
+    bundleId: string,
+    fresh: boolean,
+    url?: string,
+  ): Promise<void> {
     if (session.kind === "direct") {
       if (fresh) {
         await session.client
           .request("POST", `${session.prefix}/wda/apps/terminate`, { bundleId })
           .catch(() => {});
       }
+      if (url) {
+        await session.client.request("POST", `${session.prefix}/url`, { url });
+        return;
+      }
       await session.client.request("POST", `${session.prefix}/wda/apps/launch`, { bundleId });
       return;
     }
     if (fresh) {
       await this.mobileOn(session, "terminateApp", { bundleId }).catch(() => {});
+    }
+    if (url) {
+      await this.mobileOn(session, "deepLink", { url, bundleId });
+      return;
     }
     await this.mobileOn(session, "launchApp", { bundleId });
   }
@@ -1108,7 +1250,27 @@ export class IPhone implements Phone {
     flags: ActionFlags = {},
   ): Promise<unknown> {
     if (command === "state") {
-      const session = await this.ensureSession();
+      let session: IosSession | undefined;
+      if (this.hidEnabled()) {
+        session = await this.tryDirectSession();
+        if (!session) {
+          const [lockResult, displayResult] = await Promise.allSettled([
+            iosHid.getLockState(this.udid),
+            iosHid.getDisplayInfo(this.udid),
+          ]);
+          const lock = lockResult.status === "fulfilled" ? lockResult.value : undefined;
+          const display = displayResult.status === "fulfilled" ? displayResult.value : undefined;
+          if (lock || display) {
+            return {
+              screenOn: display?.screenOn ?? null,
+              locked: lock?.locked ?? false,
+              app: null,
+              keyboard: false,
+            };
+          }
+        }
+      }
+      session ??= await this.ensureSession();
       if (session.kind === "direct") {
         const info = (
           await session.client.request<{ bundleId: string }>("GET", "/wda/activeAppInfo")
@@ -1208,7 +1370,36 @@ export class IPhone implements Phone {
       return { ...image, points: { width, height } };
     }
     if (command === "wait") {
-      const session = await this.ensureSession();
+      let session: IosSession | undefined;
+      if (this.hidEnabled()) {
+        session = await this.tryDirectSession();
+        if (!session) {
+          await this.checkDeviceLocked();
+          const axEndpoint = await this.resolveAxEndpoint();
+          if (axEndpoint) {
+            const start = performance.now();
+            let activeEndpoint = axEndpoint;
+            while (true) {
+              let parsed = await this.coreDeviceAxControls(selector, activeEndpoint);
+              if (parsed === undefined) {
+                const refreshed = await this.resolveAxEndpoint(true);
+                if (refreshed) {
+                  activeEndpoint = refreshed;
+                  parsed = await this.coreDeviceAxControls(selector, activeEndpoint);
+                }
+              }
+              if (parsed === undefined) break;
+              if (parsed.length > 0) {
+                return { ms: Math.round(performance.now() - start) };
+              }
+              const left = 10_000 - (performance.now() - start);
+              if (left <= 0) throw new Error("not_reached");
+              await Bun.sleep(Math.min(200, left));
+            }
+          }
+        }
+      }
+      session ??= await this.ensureSession();
       const start = performance.now();
       const hasMatch = async (): Promise<boolean> => {
         if (session.kind === "direct") {
@@ -1225,7 +1416,25 @@ export class IPhone implements Phone {
       return { ms: Math.round(performance.now() - start) };
     }
     if (command === "ui" || command === "find") {
-      const session = await this.ensureSession();
+      let session: IosSession | undefined;
+      if (this.hidEnabled()) {
+        session = await this.tryDirectSession();
+        if (!session) {
+          await this.checkDeviceLocked();
+          const axControls = await this.coreDeviceAxControls(selector);
+          if (axControls !== undefined) {
+            if (command === "find") return toUiControl(one(axControls));
+            return {
+              elements: axControls
+                .filter(
+                  (control) => control.text || control.desc || control.id || control.clickable,
+                )
+                .map(toUiControl),
+            };
+          }
+        }
+      }
+      session ??= await this.ensureSession();
       if (session.kind === "direct") {
         const parsed = await this.sourceControls(session, selector);
         if (parsed !== undefined) {
@@ -1247,35 +1456,48 @@ export class IPhone implements Phone {
       };
     }
     if (command === "open") {
-      const bundleId = words[0] ?? "";
-      if (!bundleIdPattern.test(bundleId)) throw new Error("invalid_bundle_id");
+      const target = words[0] ?? "";
+      let bundleId: string;
+      let url: string | undefined;
+      if (/^https?:\/\//i.test(target)) {
+        if (flags.url !== undefined || !isValidHttpUrl(target)) throw new Error("invalid_url");
+        bundleId = "com.apple.mobilesafari";
+        url = target;
+      } else {
+        if (!bundleIdPattern.test(target)) throw new Error("invalid_bundle_id");
+        if (flags.url !== undefined && !isValidHttpUrl(flags.url)) throw new Error("invalid_url");
+        bundleId = target;
+        url = flags.url;
+      }
       if (this.hidEnabled()) {
         await beforeInput();
         try {
-          await iosHid.launchApp(this.udid, bundleId, { fresh: flags.fresh });
+          await iosHid.launchApp(this.udid, bundleId, { fresh: flags.fresh, url });
           return null;
         } catch {}
         const session = await this.ensureSession();
-        await this.launchWdaApp(session, bundleId, Boolean(flags.fresh));
+        await this.launchWdaApp(session, bundleId, Boolean(flags.fresh), url);
         return null;
       }
       const session = await this.ensureSession();
       await beforeInput();
-      await this.launchWdaApp(session, bundleId, Boolean(flags.fresh));
+      await this.launchWdaApp(session, bundleId, Boolean(flags.fresh), url);
       return null;
+    }
+    if (command === "paste") {
+      if (!this.hidEnabled()) throw new Error("paste_requires_coredevice");
+      const text = words[0] ?? "";
+      await beforeInput();
+      await iosHid.setPasteboardText(this.udid, text);
+      return { bytes: Buffer.byteLength(text, "utf8") };
     }
     if (command === "key") {
       const resolved = resolveIosKey(words[0] ?? "");
       if (flags.meta !== undefined) throw new Error("unsupported_ios_key_meta");
       if (this.hidEnabled() && resolved.kind !== "unlock") {
-        const client = await iosHid.connect(this.udid).catch(() => undefined);
+        const client = await this.ensureHidClient().catch(() => undefined);
         if (client) {
-          try {
-            await beforeInput();
-          } catch (error) {
-            client.close();
-            throw error;
-          }
+          await beforeInput();
           try {
             if (resolved.kind === "lock") {
               await client.pressLock();
@@ -1286,10 +1508,9 @@ export class IPhone implements Phone {
             } else {
               await client.pressVolumeDown();
             }
-            await client.flushAndClose(60);
             return null;
           } catch {
-            client.close();
+            this.dropHidClient(client);
           }
           const fallbackSession = await this.ensureSession();
           await this.sendWdaKey(fallbackSession, resolved);
@@ -1352,14 +1573,9 @@ export class IPhone implements Phone {
       if (this.hidEnabled()) {
         const points = await this.resolveHidScreenPoints();
         if (points) {
-          const client = await iosHid.connect(this.udid).catch(() => undefined);
+          const client = await this.ensureHidClient().catch(() => undefined);
           if (client) {
-            try {
-              await beforeInput();
-            } catch (error) {
-              client.close();
-              throw error;
-            }
+            await beforeInput();
             try {
               if (endX !== undefined && endY !== undefined) {
                 await client.drag(
@@ -1370,12 +1586,11 @@ export class IPhone implements Phone {
                   { steps: 12, durationMs: 250 },
                 );
               } else {
-                await client.tap(startX / points.width, startY / points.height, 30);
+                await client.tap(startX / points.width, startY / points.height, 50);
               }
-              await client.flushAndClose(60);
               return null;
             } catch {
-              client.close();
+              this.dropHidClient(client);
             }
             await this.ensureSession();
             await this.sendPointerActions(startX, startY, endX, endY);
@@ -1389,22 +1604,36 @@ export class IPhone implements Phone {
       return null;
     }
     if (command === "tap") {
-      const session = await this.ensureSession();
+      let session: IosSession | undefined;
+      if (this.hidEnabled()) {
+        session = await this.tryDirectSession();
+        if (!session) {
+          await this.checkDeviceLocked();
+          const axControls = await this.coreDeviceAxControls(selector);
+          if (axControls !== undefined) {
+            const target = one(axControls);
+            if (target.center[0] === 0 && target.center[1] === 0) {
+              throw new Error(
+                "iOS AXAuditDaemon omitted frame bounds for this control. Take a screenshot and tap screen-point coordinates.",
+              );
+            }
+            if (await this.tapPointWithHid(target.center[0], target.center[1], beforeInput)) {
+              return toUiControl(target);
+            }
+            await this.ensureSession();
+            await this.sendPointerActions(target.center[0], target.center[1]);
+            return toUiControl(target);
+          }
+        }
+      }
+      session ??= await this.ensureSession();
       if (session.kind === "direct") {
         const parsed = await this.sourceControls(session, selector);
         if (parsed !== undefined) {
           const target = one(parsed);
           await beforeInput();
-          if (this.hidEnabled()) {
-            const points = await this.resolveHidScreenPoints();
-            if (
-              points &&
-              (await this.runOneShotHid((client) =>
-                client.tap(target.center[0] / points.width, target.center[1] / points.height, 30),
-              ))
-            ) {
-              return toUiControl(target);
-            }
+          if (await this.tapPointWithHid(target.center[0], target.center[1])) {
+            return toUiControl(target);
           }
           await this.sendPointerActions(target.center[0], target.center[1]);
           return toUiControl(target);
