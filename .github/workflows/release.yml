@@ -43,7 +43,9 @@ jobs:
       - name: Pack release tarball and checksums
         run: |
           bun pm pack
-          sha256sum agent-phone-*.tgz > SHA256SUMS.txt
+          TARBALL="$(basename "$(ls ./*.tgz | head -n 1)")"
+          echo "TARBALL=$TARBALL" >> "$GITHUB_ENV"
+          sha256sum "$TARBALL" > SHA256SUMS.txt
           cat SHA256SUMS.txt
 
       - name: Publish to npm
@@ -55,7 +57,7 @@ jobs:
             exit 0
           fi
           printf '//registry.npmjs.org/:_authToken=%s\n' "$NODE_AUTH_TOKEN" > ~/.npmrc
-          npm publish agent-phone-*.tgz --provenance --access public
+          npm publish "$TARBALL" --provenance --access public
 
       - name: Create GitHub Release
         env:
@@ -66,4 +68,4 @@ jobs:
           if [[ "$REF_NAME" == *-* ]]; then
             FLAGS+=(--prerelease)
           fi
-          gh release create "$REF_NAME" agent-phone-*.tgz SHA256SUMS.txt "${FLAGS[@]}"
+          gh release create "$REF_NAME" "$TARBALL" SHA256SUMS.txt "${FLAGS[@]}"

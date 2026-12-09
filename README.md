@@ -18,11 +18,11 @@ brew install redis oven-sh/bun/bun
 brew services start redis
 
 # Global install with Bun
-bun add -g agent-phone
+bun add -g @sfumato-ai/agent-phone
 agent-phone --version
 ```
 
-You can also run it without a global install using `bunx agent-phone`, or run from source after cloning the repository with `bun install --frozen-lockfile` and `./agent-phone`.
+You can also run it without a global install using `bunx @sfumato-ai/agent-phone`, or run from source after cloning the repository with `bun install --frozen-lockfile` and `./agent-phone`.
 
 | Target | Serial format | Requirements |
 | --- | --- | --- |

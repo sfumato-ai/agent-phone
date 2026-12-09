@@ -1,5 +1,5 @@
 {
-  "name": "agent-phone",
+  "name": "@sfumato-ai/agent-phone",
   "version": "0.3.0",
   "description": "TypeScript CLI for coding agents to control Android and iOS devices",
   "license": "Apache-2.0",
