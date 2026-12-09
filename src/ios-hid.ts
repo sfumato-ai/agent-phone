@@ -2,7 +2,7 @@ import { execFile } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { mkdir, mkdtemp, readFile, rename, rm, writeFile } from "node:fs/promises";
 import { createConnection, type Socket } from "node:net";
-import { networkInterfaces, tmpdir } from "node:os";
+import { networkInterfaces } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { promisify } from "node:util";
 import * as appleDevices from "./apple-devices";
@@ -2338,10 +2338,8 @@ async function runDevicectlLockState(
   if (!directory) return null;
   if (signal?.aborted) throw new Error("hid_aborted");
 
-  const temp = await mkdtemp(join(tmpdir(), "agent-phone-lockstate-"));
-  const outputPath = join(temp, "lock-state.json");
   try {
-    await execFileAsync(
+    const { stdout } = await execFileAsync(
       "xcrun",
       [
         "devicectl",
@@ -2352,15 +2350,16 @@ async function runDevicectlLockState(
         udid,
         "--quiet",
         "--json-output",
-        outputPath,
+        "-",
       ],
       {
         env: env.withDeveloperDir(directory),
         timeout: COREDEVICE_RPC_TIMEOUT_MS,
+        maxBuffer: 1024 * 1024,
         signal,
       },
     );
-    const parsed: unknown = JSON.parse(await readFile(outputPath, "utf8"));
+    const parsed: unknown = JSON.parse(stdout);
     if (typeof parsed === "object" && parsed !== null && !Array.isArray(parsed)) {
       return parsed as Record<string, unknown>;
     }
@@ -2370,8 +2369,6 @@ async function runDevicectlLockState(
     const code = (error as NodeJS.ErrnoException | undefined)?.code;
     if (code === "ENOENT") return null;
     throw error;
-  } finally {
-    await rm(temp, { recursive: true, force: true });
   }
 }
 
@@ -2381,28 +2378,42 @@ export async function getLockState(
   options?: { devicectlRunner?: DevicectlLockStateRunner },
 ): Promise<IosLockState> {
   if (signal?.aborted) throw new Error("hid_aborted");
-  const runner = options?.devicectlRunner ?? runDevicectlLockState;
-  const devicectlReport = await runner(udid, signal);
-  if (devicectlReport !== null) {
-    return parseLockState(devicectlReport);
+  if (options?.devicectlRunner) {
+    const devicectlReport = await options.devicectlRunner(udid, signal);
+    if (devicectlReport !== null) {
+      return parseLockState(devicectlReport);
+    }
   }
-  return withServiceChannel(
-    udid,
-    (endpoint) => endpoint.deviceInfoPort,
-    DEVICE_INFO_SERVICE_NAME,
-    signal,
-    async (channel) => {
-      const output = await invokeCoreDevice(
-        channel,
-        GET_LOCK_STATE_FEATURE,
-        {},
-        GET_LOCK_STATE_ACTION,
-        COREDEVICE_RPC_TIMEOUT_MS,
-        signal,
-      );
-      return parseLockState(output);
-    },
-  );
+  try {
+    return await withServiceChannel(
+      udid,
+      (endpoint) => endpoint.deviceInfoPort,
+      DEVICE_INFO_SERVICE_NAME,
+      signal,
+      async (channel) => {
+        const output = await invokeCoreDevice(
+          channel,
+          GET_LOCK_STATE_FEATURE,
+          {},
+          GET_LOCK_STATE_ACTION,
+          COREDEVICE_RPC_TIMEOUT_MS,
+          signal,
+        );
+        return parseLockState(output);
+      },
+    );
+  } catch (error) {
+    if (signal?.aborted) throw new Error("hid_aborted");
+    // iOS 18.7 DeviceInfoService rejects RemoteXPC getlockstate with ActionError;
+    // fall back to macOS devicectl when available.
+    if (error instanceof CoreDeviceServiceError && !options?.devicectlRunner) {
+      const devicectlReport = await runDevicectlLockState(udid, signal);
+      if (devicectlReport !== null) {
+        return parseLockState(devicectlReport);
+      }
+    }
+    throw error;
+  }
 }
 
 export async function getDisplayInfo(udid: string, signal?: AbortSignal): Promise<IosDisplayInfo> {

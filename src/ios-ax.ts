@@ -1,5 +1,11 @@
 import { createConnection, type Socket } from "node:net";
-import type { IosAxElement, IosAxSnapshot } from "./types";
+import type {
+  AxAuditSession,
+  AxSnapshotOptions,
+  ConnectAxAuditOptions,
+  IosAxElement,
+  IosAxSnapshot,
+} from "./types";
 
 const BPLIST_HEADER = new Uint8Array([0x62, 0x70, 0x6c, 0x69, 0x73, 0x74, 0x30, 0x30]);
 const BPLIST_TRAILER_SIZE = 32;
@@ -11,6 +17,7 @@ export const DTX_MAGIC = 0x1f3d5b79;
 export const DTX_FRAGMENT_HEADER_SIZE = 32;
 export const DTX_PAYLOAD_HEADER_SIZE = 16;
 export const DTX_PRIMITIVE_DICT_MAGIC = 0x1f0;
+const DTX_PRIMITIVE_DICT_TAG_BYTE = 0xf0;
 
 export const DTX_MSG_OK = 0;
 export const DTX_MSG_DATA = 1;
@@ -36,10 +43,8 @@ const DEFAULT_CONNECT_TIMEOUT_MS = 5_000;
 const DEFAULT_SNAPSHOT_MAX_ELEMENTS = 80;
 const DEFAULT_SNAPSHOT_STEP_TIMEOUT_MS = 1_500;
 const DEFAULT_SNAPSHOT_TOTAL_TIMEOUT_MS = 15_000;
-const DEFAULT_RPC_TIMEOUT_MS = 3_000;
 
 const DIRECTION_NEXT = 4;
-const AX_ACTION_ACTIVATE = "AXAction-2010";
 const HOST_API_VERSION = 157;
 const MAX_RSD_PLIST_BYTES = 4 * 1024 * 1024;
 const RSD_CHECKIN_XML =
@@ -165,15 +170,6 @@ export type AxAuditElement = {
   raw: Record<string, unknown>;
 };
 
-export type AxAuditNode = {
-  objectType: "AXAuditNode_v1";
-  element?: AxAuditElement;
-  humanReadableDescription?: string;
-  humanReadableRoleDescription?: string;
-  children: AxAuditNode[];
-  raw: Record<string, unknown>;
-};
-
 export type AxInspectorFocus = {
   objectType: "AXAuditInspectorFocus_v1";
   captionText?: string;
@@ -181,29 +177,6 @@ export type AxInspectorFocus = {
   element?: AxAuditElement;
   sections: AxInspectorSection[];
   raw: Record<string, unknown>;
-};
-
-export type ConnectAxAuditOptions = {
-  timeoutMs?: number;
-  signal?: AbortSignal;
-  rsdCheckin?: boolean;
-};
-
-export type AxSnapshotOptions = {
-  maxElements?: number;
-  stepTimeoutMs?: number;
-  totalTimeoutMs?: number;
-  fetchMissingAttributes?: boolean;
-  signal?: AbortSignal;
-};
-
-export type AxAuditSession = {
-  readonly isOpen: boolean;
-  snapshot(options?: AxSnapshotOptions): Promise<IosAxSnapshot>;
-  frontmostApp(timeoutMs?: number): Promise<string | null>;
-  setElementValue(platformElement: Uint8Array, value: string): Promise<void>;
-  performActivate(platformElement: Uint8Array): Promise<void>;
-  close(): void;
 };
 
 function viewOf(bytes: Uint8Array): DataView {
@@ -1249,8 +1222,9 @@ export function decodePrimitiveDictionary(bytes: Uint8Array): DtxPrimitivePair[]
     throw new Error("Invalid PrimitiveDictionary: header shorter than 16 bytes.");
   }
   const view = viewOf(bytes);
+  // Apple DTXPrimitiveDictionary encodes the 0xf0 tag in the low byte; upper bytes vary per message (e.g. 0x1f0, 0x3f0, 0x29f0).
   const magic = view.getUint32(0, true);
-  if ((magic & 0xff) !== (DTX_PRIMITIVE_DICT_MAGIC & 0xff)) {
+  if ((magic & 0xff) !== DTX_PRIMITIVE_DICT_TAG_BYTE) {
     throw new Error(`Invalid PrimitiveDictionary magic: 0x${magic.toString(16)}.`);
   }
   const bodyLengthBig = view.getBigUint64(8, true);
@@ -1812,32 +1786,6 @@ export function deserializeAxObject(raw: unknown): unknown {
       return section;
     }
 
-    if (objectType === "AXAuditNode_v1") {
-      const rawElement = innerRecord.AuditElementValue_v1 ?? innerRecord.ElementValue_v1;
-      const element =
-        isRecord(rawElement) && rawElement.objectType === "AXAuditElement_v1"
-          ? (rawElement as AxAuditElement)
-          : undefined;
-      const rawChildren = Array.isArray(innerRecord.ChildrenValue_v1)
-        ? innerRecord.ChildrenValue_v1
-        : [];
-      const children: AxAuditNode[] = [];
-      for (const child of rawChildren) {
-        if (isRecord(child) && child.objectType === "AXAuditNode_v1") {
-          children.push(child as AxAuditNode);
-        }
-      }
-      const node: AxAuditNode = {
-        objectType: "AXAuditNode_v1",
-        element,
-        humanReadableDescription: asString(innerRecord.HumanReadableDescriptionValue_v1),
-        humanReadableRoleDescription: asString(innerRecord.HumanReadableRoleDescriptionValue_v1),
-        children,
-        raw: innerRecord,
-      };
-      return node;
-    }
-
     if (objectType === "AXAuditInspectorFocus_v1") {
       const rawElement = innerRecord.ElementValue_v1;
       const element =
@@ -2263,108 +2211,6 @@ function makePassthroughEnvelope(value: unknown): Record<string, unknown> {
   };
 }
 
-function makeAxElementEnvelope(platformElement: Uint8Array): Record<string, unknown> {
-  return {
-    ObjectType: "AXAuditElement_v1",
-    Value: {
-      PlatformElementValue_v1: platformElement,
-    },
-  };
-}
-
-function makeAxAttributeEnvelope(
-  attributeName: string,
-  extras?: { settable?: boolean; performsAction?: boolean },
-): Record<string, unknown> {
-  const value: Record<string, unknown> = {
-    AttributeNameValue_v1: attributeName,
-  };
-  if (extras?.settable) value.SettableValue_v1 = 1;
-  if (extras?.performsAction) value.PerformsActionValue_v1 = 1;
-  return {
-    ObjectType: "AXAuditElementAttribute_v1",
-    Value: value,
-  };
-}
-
-function formatDtxError(object: unknown): string {
-  if (typeof object === "string") return object;
-  if (isRecord(object)) {
-    const domain = asString(object.NSDomain);
-    const code = asNumber(object.NSCode);
-    const userInfo = isRecord(object.NSUserInfo) ? object.NSUserInfo : undefined;
-    const desc =
-      asString(userInfo?.NSLocalizedDescription) ??
-      asString(userInfo?.NSDebugDescription) ??
-      asString(object.localizedDescription);
-    const parts: string[] = [];
-    if (domain) parts.push(domain);
-    if (code !== undefined) parts.push(`code=${code}`);
-    if (desc) parts.push(desc);
-    if (parts.length > 0) return `DTX error (${parts.join(", ")})`;
-  }
-  return "DTX remote call returned an error.";
-}
-
-function extractAppFromRecord(
-  record: Record<string, unknown>,
-  targetPid?: number,
-): { app?: string; pid?: number; frontmost?: boolean } {
-  const pid = asNumber(
-    record.pid ?? record.PID ?? record.frontmostAppPid ?? record.processIdentifier,
-  );
-  const app =
-    asString(record.bundleIdentifier) ??
-    asString(record.BundleIdentifier) ??
-    asString(record.bundleId) ??
-    asString(record.bundleID) ??
-    asString(record.displayName) ??
-    asString(record.name) ??
-    asString(record.processName);
-  const frontmost =
-    asBoolean(record.frontmost ?? record.isFrontmost ?? record.active) ||
-    (targetPid !== undefined && pid !== undefined && pid === targetPid);
-  return { app, pid, frontmost };
-}
-
-function extractFrontmostApp(raw: unknown, targetPid?: number): string | null {
-  const value = deserializeAxObject(raw);
-  if (typeof value === "string") {
-    const trimmed = value.trim();
-    return trimmed.length > 0 && !/^\d+$/.test(trimmed) ? trimmed : null;
-  }
-  if (Array.isArray(value)) {
-    let fallback: string | null = null;
-    for (const item of value) {
-      if (typeof item === "string" && item.trim()) {
-        if (!fallback) fallback = item.trim();
-        continue;
-      }
-      if (isRecord(item)) {
-        const parsed = extractAppFromRecord(item, targetPid);
-        if (parsed.app) {
-          if (parsed.frontmost) return parsed.app;
-          if (!fallback) fallback = parsed.app;
-        }
-      }
-    }
-    return fallback;
-  }
-  if (isRecord(value)) {
-    const direct = extractAppFromRecord(value, targetPid);
-    if (direct.app) return direct.app;
-    if (targetPid !== undefined && String(targetPid) in value) {
-      const matched = extractFrontmostApp(value[String(targetPid)], targetPid);
-      if (matched) return matched;
-    }
-    for (const entry of Object.values(value)) {
-      const candidate = extractFrontmostApp(entry, targetPid);
-      if (candidate) return candidate;
-    }
-  }
-  return null;
-}
-
 type PendingWaiter<T> = {
   resolve: (value: T) => void;
   reject: (error: Error) => void;
@@ -2372,12 +2218,48 @@ type PendingWaiter<T> = {
   cleanupAbort?: () => void;
 };
 
+function clearPendingWaiter<T>(waiter: PendingWaiter<T>): void {
+  if (waiter.timer) clearTimeout(waiter.timer);
+  waiter.cleanupAbort?.();
+}
+
+function createPendingWaiter<T>(options: {
+  timeoutMs: number;
+  signal?: AbortSignal;
+  onTimeout: (resolve: (value: T) => void, reject: (error: Error) => void) => void;
+  onCleanup: (waiter: PendingWaiter<T>) => void;
+  register: (waiter: PendingWaiter<T>) => void;
+}): Promise<T> {
+  return new Promise<T>((resolve, reject) => {
+    const waiter: PendingWaiter<T> = { resolve, reject };
+    waiter.timer = setTimeout(
+      () => {
+        options.onCleanup(waiter);
+        waiter.cleanupAbort?.();
+        options.onTimeout(resolve, reject);
+      },
+      Math.max(1, options.timeoutMs),
+    );
+    if (options.signal) {
+      const abortSignal = options.signal;
+      const onAbort = () => {
+        options.onCleanup(waiter);
+        if (waiter.timer) clearTimeout(waiter.timer);
+        reject(createAbortError(abortSignal));
+      };
+      abortSignal.addEventListener("abort", onAbort, { once: true });
+      waiter.cleanupAbort = () => abortSignal.removeEventListener("abort", onAbort);
+    }
+    options.register(waiter);
+  });
+}
+
 function createAbortError(signal?: AbortSignal): Error {
   const reason = signal?.reason;
   if (reason instanceof Error) return reason;
-  const err = new Error(typeof reason === "string" ? reason : "Operation aborted.");
-  err.name = "AbortError";
-  return err;
+  const error = new Error(typeof reason === "string" ? reason : "Operation aborted.");
+  error.name = "AbortError";
+  return error;
 }
 
 function encodeLengthPrefixedPlist(xml: string): Uint8Array {
@@ -2403,8 +2285,8 @@ export async function connectAxAudit(
   const deadline = Date.now() + connectTimeoutMs;
   const connected = await new Promise<{ socket: Socket; takeEarlyData: () => Uint8Array[] }>(
     (resolveSocket, rejectSocket) => {
-      const sock = createConnection({ host, port });
-      sock.setNoDelay(true);
+      const socket = createConnection({ host, port, family: host.includes(":") ? 6 : 4 });
+      socket.setNoDelay(true);
       let settled = false;
 
       const earlyChunks: Uint8Array[] = [];
@@ -2412,12 +2294,12 @@ export async function connectAxAudit(
         if (chunk.byteLength > 0) earlyChunks.push(new Uint8Array(chunk));
       };
       const onIdleError = () => {};
-      sock.on("data", onEarlyData);
+      socket.on("data", onEarlyData);
 
       const cleanup = () => {
         clearTimeout(timer);
-        sock.off("connect", onConnect);
-        sock.off("error", onError);
+        socket.off("connect", onConnect);
+        socket.off("error", onError);
         connectSignal?.removeEventListener("abort", onAbort);
       };
 
@@ -2425,8 +2307,8 @@ export async function connectAxAudit(
         if (settled) return;
         settled = true;
         cleanup();
-        sock.off("data", onEarlyData);
-        sock.destroy();
+        socket.off("data", onEarlyData);
+        socket.destroy();
         rejectSocket(error);
       };
 
@@ -2434,15 +2316,15 @@ export async function connectAxAudit(
         if (settled) return;
         settled = true;
         cleanup();
-        sock.on("error", onIdleError);
+        socket.on("error", onIdleError);
         let detached = false;
         resolveSocket({
-          socket: sock,
+          socket,
           takeEarlyData: () => {
             if (detached) return [];
             detached = true;
-            sock.off("data", onEarlyData);
-            sock.off("error", onIdleError);
+            socket.off("data", onEarlyData);
+            socket.off("error", onIdleError);
             return earlyChunks.splice(0);
           },
         });
@@ -2455,8 +2337,8 @@ export async function connectAxAudit(
         connectTimeoutMs,
       );
 
-      sock.once("connect", onConnect);
-      sock.once("error", onError);
+      socket.once("connect", onConnect);
+      socket.once("error", onError);
       connectSignal?.addEventListener("abort", onAbort, { once: true });
     },
   );
@@ -2464,12 +2346,9 @@ export async function connectAxAudit(
 
   let open = true;
   let nextIdentifier = 1;
-  let lastFrontmostApp: string | null = null;
-  let lastFrontmostPid: number | undefined;
   let cleanupSent = false;
 
   const reader = new DtxFrameReader();
-  const pendingReplies = new Map<number, PendingWaiter<DtxDecodedMessage>>();
   const focusQueue: unknown[] = [];
   const focusWaiters: PendingWaiter<unknown>[] = [];
   let rsdWaiter: PendingWaiter<void> | undefined;
@@ -2483,28 +2362,19 @@ export async function connectAxAudit(
     if (rsdWaiter) {
       const waiter = rsdWaiter;
       rsdWaiter = undefined;
-      if (waiter.timer) clearTimeout(waiter.timer);
-      waiter.cleanupAbort?.();
+      clearPendingWaiter(waiter);
       waiter.reject(error);
     }
     if (handshakeWaiter) {
       const waiter = handshakeWaiter;
       handshakeWaiter = undefined;
-      if (waiter.timer) clearTimeout(waiter.timer);
-      waiter.cleanupAbort?.();
-      waiter.reject(error);
-    }
-    for (const [id, waiter] of pendingReplies) {
-      pendingReplies.delete(id);
-      if (waiter.timer) clearTimeout(waiter.timer);
-      waiter.cleanupAbort?.();
+      clearPendingWaiter(waiter);
       waiter.reject(error);
     }
     while (focusWaiters.length > 0) {
       const waiter = focusWaiters.shift();
       if (!waiter) break;
-      if (waiter.timer) clearTimeout(waiter.timer);
-      waiter.cleanupAbort?.();
+      clearPendingWaiter(waiter);
       waiter.reject(error);
     }
   };
@@ -2524,36 +2394,37 @@ export async function connectAxAudit(
     socket.write(frame);
   };
 
-  const sendOkAck = (msg: DtxDecodedMessage) => {
+  const sendOkAck = (message: DtxDecodedMessage) => {
     if (!open) return;
-    const ack = encodeDtxMessage({
-      identifier: msg.identifier,
-      conversationIndex: msg.conversationIndex + 1,
-      channelCode: msg.channelCode,
-      expectsReply: false,
-      msgType: DTX_MSG_OK,
-    });
-    socket.write(ack);
+    socket.write(
+      encodeDtxMessage({
+        identifier: message.identifier,
+        conversationIndex: message.conversationIndex + 1,
+        channelCode: message.channelCode,
+        expectsReply: false,
+        msgType: DTX_MSG_OK,
+      }),
+    );
   };
 
-  const sendObjectReply = (msg: DtxDecodedMessage, value: unknown) => {
+  const sendObjectReply = (message: DtxDecodedMessage, value: unknown) => {
     if (!open) return;
-    const reply = encodeDtxMessage({
-      identifier: msg.identifier,
-      conversationIndex: msg.conversationIndex + 1,
-      channelCode: msg.channelCode,
-      expectsReply: false,
-      msgType: DTX_MSG_OBJECT,
-      object: value,
-    });
-    socket.write(reply);
+    socket.write(
+      encodeDtxMessage({
+        identifier: message.identifier,
+        conversationIndex: message.conversationIndex + 1,
+        channelCode: message.channelCode,
+        expectsReply: false,
+        msgType: DTX_MSG_OBJECT,
+        object: value,
+      }),
+    );
   };
 
   const deliverFocus = (rawFocus: unknown) => {
     const waiter = focusWaiters.shift();
     if (waiter) {
-      if (waiter.timer) clearTimeout(waiter.timer);
-      waiter.cleanupAbort?.();
+      clearPendingWaiter(waiter);
       waiter.resolve(rawFocus);
       return;
     }
@@ -2563,84 +2434,41 @@ export async function connectAxAudit(
     }
   };
 
-  const updateFrontmostFromArgs = (args: readonly unknown[]) => {
-    for (const arg of args) {
-      const unwrapped = deserializeAxObject(arg);
-      if (typeof unwrapped === "number" && Number.isInteger(unwrapped) && unwrapped > 0) {
-        lastFrontmostPid = unwrapped;
-      } else if (typeof unwrapped === "bigint" && unwrapped > 0n) {
-        lastFrontmostPid = Number(unwrapped);
-      } else if (isRecord(unwrapped)) {
-        const parsed = extractAppFromRecord(unwrapped, lastFrontmostPid);
-        if (parsed.pid !== undefined) lastFrontmostPid = parsed.pid;
-        if (parsed.app) lastFrontmostApp = parsed.app;
-      } else if (typeof unwrapped === "string") {
-        const trimmed = unwrapped.trim();
-        if (trimmed && !/^\d+$/.test(trimmed)) {
-          lastFrontmostApp = trimmed;
-        }
+  // Real iOS 18.7 axAuditDaemon closes the socket if the client initiates
+  // _notifyOfPublishedCapabilities:; wait passively and answer hostApiVersion with 157.
+  const handleMessage = (message: DtxDecodedMessage) => {
+    if (message.msgType !== DTX_MSG_DISPATCH) return;
+    const selector = message.selector ?? "";
+    if (message.expectsReply) {
+      if (selector === "hostApiVersion") {
+        sendObjectReply(message, HOST_API_VERSION);
+      } else {
+        sendOkAck(message);
       }
     }
-  };
-
-  const handleMessage = (msg: DtxDecodedMessage) => {
-    if (msg.conversationIndex >= 1) {
-      const pending = pendingReplies.get(msg.identifier);
-      if (pending) {
-        pendingReplies.delete(msg.identifier);
-        if (pending.timer) clearTimeout(pending.timer);
-        pending.cleanupAbort?.();
-        if (msg.msgType === DTX_MSG_ERROR) {
-          pending.reject(new Error(formatDtxError(msg.object)));
-        } else {
-          pending.resolve(msg);
-        }
-        return;
+    if (selector === "_notifyOfPublishedCapabilities:") {
+      handshakeComplete = true;
+      if (handshakeWaiter) {
+        const waiter = handshakeWaiter;
+        handshakeWaiter = undefined;
+        clearPendingWaiter(waiter);
+        waiter.resolve();
       }
+      return;
     }
-
-    if (msg.msgType === DTX_MSG_DISPATCH) {
-      const selector = msg.selector ?? "";
-      if (msg.expectsReply) {
-        if (selector === "hostApiVersion") {
-          sendObjectReply(msg, HOST_API_VERSION);
-        } else {
-          sendOkAck(msg);
-        }
-      }
-      if (selector === "_notifyOfPublishedCapabilities:") {
-        handshakeComplete = true;
-        if (handshakeWaiter) {
-          const waiter = handshakeWaiter;
-          handshakeWaiter = undefined;
-          if (waiter.timer) clearTimeout(waiter.timer);
-          waiter.cleanupAbort?.();
-          waiter.resolve();
-        }
-        return;
-      }
-      if (
-        selector === "hostInspectorCurrentElementChanged:" ||
-        selector === "deviceInspectorFocus:"
-      ) {
-        deliverFocus(msg.auxValues[0]);
-        return;
-      }
-      if (
-        selector === "deviceFrontmostAppPidDidUpdate:frontmostAppPid:" ||
-        selector === "hostAppStateChanged:info:"
-      ) {
-        updateFrontmostFromArgs(msg.auxValues);
-        return;
-      }
+    if (
+      selector === "hostInspectorCurrentElementChanged:" ||
+      selector === "deviceInspectorFocus:"
+    ) {
+      deliverFocus(message.auxValues[0]);
     }
   };
 
   const processDtxBytes = (bytes: Uint8Array) => {
     if (!open || bytes.byteLength === 0) return;
     const messages = reader.push(bytes);
-    for (const msg of messages) {
-      handleMessage(msg);
+    for (const message of messages) {
+      handleMessage(message);
     }
   };
 
@@ -2670,8 +2498,7 @@ export async function connectAxAudit(
       if (rsdWaiter) {
         const waiter = rsdWaiter;
         rsdWaiter = undefined;
-        if (waiter.timer) clearTimeout(waiter.timer);
-        waiter.cleanupAbort?.();
+        clearPendingWaiter(waiter);
         waiter.resolve();
       }
       if (trailing.byteLength > 0) {
@@ -2706,55 +2533,6 @@ export async function connectAxAudit(
     sendRaw(encodeDtxDispatch(id, 0, selector, args, false));
   };
 
-  const dispatchWithReply = (
-    selector: string,
-    args: readonly unknown[],
-    timeoutMs: number,
-    signal?: AbortSignal,
-  ): Promise<DtxDecodedMessage> => {
-    if (!open) {
-      return Promise.reject(new Error("AXAuditDaemon session is closed."));
-    }
-    if (signal?.aborted) {
-      return Promise.reject(createAbortError(signal));
-    }
-    const id = nextIdentifier++;
-    return new Promise<DtxDecodedMessage>((resolveReply, rejectReply) => {
-      const waiter: PendingWaiter<DtxDecodedMessage> = {
-        resolve: resolveReply,
-        reject: rejectReply,
-      };
-      waiter.timer = setTimeout(
-        () => {
-          pendingReplies.delete(id);
-          waiter.cleanupAbort?.();
-          rejectReply(new Error(`Timed out waiting for DTX reply to ${selector}.`));
-        },
-        Math.max(1, timeoutMs),
-      );
-
-      if (signal) {
-        const onAbort = () => {
-          pendingReplies.delete(id);
-          if (waiter.timer) clearTimeout(waiter.timer);
-          rejectReply(createAbortError(signal));
-        };
-        signal.addEventListener("abort", onAbort, { once: true });
-        waiter.cleanupAbort = () => signal.removeEventListener("abort", onAbort);
-      }
-
-      pendingReplies.set(id, waiter);
-      try {
-        sendRaw(encodeDtxDispatch(id, 0, selector, args, true));
-      } catch (error) {
-        pendingReplies.delete(id);
-        if (waiter.timer) clearTimeout(waiter.timer);
-        waiter.cleanupAbort?.();
-        rejectReply(error instanceof Error ? error : new Error(String(error)));
-      }
-    });
-  };
-
   const waitForNextFocus = (timeoutMs: number, signal?: AbortSignal): Promise<unknown> => {
     if (focusQueue.length > 0) {
       return Promise.resolve(focusQueue.shift());
@@ -2765,35 +2543,17 @@ export async function connectAxAudit(
     if (signal?.aborted) {
       return Promise.reject(createAbortError(signal));
     }
-    return new Promise<unknown>((resolveFocus, rejectFocus) => {
-      const waiter: PendingWaiter<unknown> = {
-        resolve: resolveFocus,
-        reject: rejectFocus,
-      };
-      const removeWaiter = () => {
-        const idx = focusWaiters.indexOf(waiter);
-        if (idx >= 0) focusWaiters.splice(idx, 1);
-      };
-      waiter.timer = setTimeout(
-        () => {
-          removeWaiter();
-          waiter.cleanupAbort?.();
-          resolveFocus(undefined);
-        },
-        Math.max(1, timeoutMs),
-      );
-
-      if (signal) {
-        const onAbort = () => {
-          removeWaiter();
-          if (waiter.timer) clearTimeout(waiter.timer);
-          rejectFocus(createAbortError(signal));
-        };
-        signal.addEventListener("abort", onAbort, { once: true });
-        waiter.cleanupAbort = () => signal.removeEventListener("abort", onAbort);
-      }
-
-      focusWaiters.push(waiter);
+    return createPendingWaiter<unknown>({
+      timeoutMs,
+      signal,
+      onTimeout: (resolve) => resolve(undefined),
+      onCleanup: (waiter) => {
+        const index = focusWaiters.indexOf(waiter);
+        if (index >= 0) focusWaiters.splice(index, 1);
+      },
+      register: (waiter) => {
+        focusWaiters.push(waiter);
+      },
     });
   };
 
@@ -2803,101 +2563,40 @@ export async function connectAxAudit(
     }
 
     if (useRsdCheckin && !rsdComplete) {
-      const rsdRemaining = Math.max(1, deadline - Date.now());
-      const rsdPromise = new Promise<void>((resolveRsd, rejectRsd) => {
-        if (rsdComplete) {
-          resolveRsd();
-          return;
-        }
-        const waiter: PendingWaiter<void> = {
-          resolve: resolveRsd,
-          reject: rejectRsd,
-        };
-        waiter.timer = setTimeout(() => {
+      const rsdPromise = createPendingWaiter<void>({
+        timeoutMs: Math.max(1, deadline - Date.now()),
+        signal: connectSignal,
+        onTimeout: (_resolve, reject) =>
+          reject(new Error("Timed out waiting for RSDCheckin response.")),
+        onCleanup: () => {
           rsdWaiter = undefined;
-          waiter.cleanupAbort?.();
-          rejectRsd(new Error("Timed out waiting for RSDCheckin response."));
-        }, rsdRemaining);
-        if (connectSignal) {
-          const onAbort = () => {
-            rsdWaiter = undefined;
-            if (waiter.timer) clearTimeout(waiter.timer);
-            rejectRsd(createAbortError(connectSignal));
-          };
-          connectSignal.addEventListener("abort", onAbort, { once: true });
-          waiter.cleanupAbort = () => connectSignal.removeEventListener("abort", onAbort);
-        }
-        rsdWaiter = waiter;
+        },
+        register: (waiter) => {
+          rsdWaiter = waiter;
+        },
       });
       sendRaw(encodeLengthPrefixedPlist(RSD_CHECKIN_XML));
       await rsdPromise;
     }
 
-    const handshakeRemaining = Math.max(1, deadline - Date.now());
-    const handshakePromise = new Promise<void>((resolveHandshake, rejectHandshake) => {
-      if (handshakeComplete) {
-        resolveHandshake();
-        return;
-      }
-      const waiter: PendingWaiter<void> = {
-        resolve: resolveHandshake,
-        reject: rejectHandshake,
-      };
-      waiter.timer = setTimeout(() => {
-        handshakeWaiter = undefined;
-        waiter.cleanupAbort?.();
-        rejectHandshake(new Error("Timed out waiting for DTX capabilities handshake."));
-      }, handshakeRemaining);
-      if (connectSignal) {
-        const onAbort = () => {
+    if (!handshakeComplete) {
+      await createPendingWaiter<void>({
+        timeoutMs: Math.max(1, deadline - Date.now()),
+        signal: connectSignal,
+        onTimeout: (_resolve, reject) =>
+          reject(new Error("Timed out waiting for DTX capabilities handshake.")),
+        onCleanup: () => {
           handshakeWaiter = undefined;
-          if (waiter.timer) clearTimeout(waiter.timer);
-          rejectHandshake(createAbortError(connectSignal));
-        };
-        connectSignal.addEventListener("abort", onAbort, { once: true });
-        waiter.cleanupAbort = () => connectSignal.removeEventListener("abort", onAbort);
-      }
-      handshakeWaiter = waiter;
-    });
-    await handshakePromise;
+        },
+        register: (waiter) => {
+          handshakeWaiter = waiter;
+        },
+      });
+    }
   } catch (error) {
     closeWithError(error instanceof Error ? error : new Error(String(error)));
     throw error;
   }
-
-  const queryElementAttribute = async (
-    platformElement: Uint8Array,
-    attributeName: string,
-    timeoutMs: number,
-    signal?: AbortSignal,
-  ): Promise<unknown> => {
-    const reply = await dispatchWithReply(
-      "deviceElement:valueForAttribute:",
-      [makeAxElementEnvelope(platformElement), makeAxAttributeEnvelope(attributeName)],
-      timeoutMs,
-      signal,
-    );
-    return deserializeAxObject(reply.object);
-  };
-
-  const resolveFrontmostApp = async (
-    timeoutMs = DEFAULT_RPC_TIMEOUT_MS,
-    signal?: AbortSignal,
-  ): Promise<string | null> => {
-    if (lastFrontmostApp) return lastFrontmostApp;
-    if (!open) return null;
-    try {
-      const reply = await dispatchWithReply("deviceRunningApplications", [], timeoutMs, signal);
-      const found = extractFrontmostApp(reply.object, lastFrontmostPid);
-      if (found) {
-        lastFrontmostApp = found;
-        return found;
-      }
-      return lastFrontmostApp;
-    } catch {
-      return lastFrontmostApp;
-    }
-  };
 
   const session: AxAuditSession = {
     get isOpen() {
@@ -2911,7 +2610,6 @@ export async function connectAxAudit(
       const maxElements = snapshotOptions?.maxElements ?? DEFAULT_SNAPSHOT_MAX_ELEMENTS;
       const stepTimeoutMs = snapshotOptions?.stepTimeoutMs ?? DEFAULT_SNAPSHOT_STEP_TIMEOUT_MS;
       const totalTimeoutMs = snapshotOptions?.totalTimeoutMs ?? DEFAULT_SNAPSHOT_TOTAL_TIMEOUT_MS;
-      const fetchMissingAttributes = snapshotOptions?.fetchMissingAttributes ?? false;
       const signal = snapshotOptions?.signal;
       if (signal?.aborted) {
         throw createAbortError(signal);
@@ -2922,7 +2620,6 @@ export async function connectAxAudit(
 
       cleanupSent = false;
       dispatchNoReply("deviceInspectorShowVisuals:", [0]);
-      dispatchNoReply("deviceSetAppMonitoringEnabled:", [true]);
       dispatchNoReply("deviceInspectorSetMonitoredEventType:", [0]);
 
       focusQueue.length = 0;
@@ -2936,6 +2633,7 @@ export async function connectAxAudit(
           if (left <= 0 || !open) break;
           if (signal?.aborted) throw createAbortError(signal);
 
+          // Step with direction 4 (Next) because direction 5 (First) emits no event when element 0 already holds focus.
           dispatchNoReply("deviceInspectorMoveWithOptions:", [
             makePassthroughEnvelope({
               allowNonAX: 0,
@@ -2960,103 +2658,10 @@ export async function connectAxAudit(
             break;
           }
           seenKeys.add(elementKey);
-
-          if (
-            fetchMissingAttributes &&
-            element.platformElement &&
-            element.platformElement.byteLength > 0
-          ) {
-            const pe = element.platformElement;
-
-            if (!element.frame && remainingMs() > 0) {
-              try {
-                const attrName = parsed.attributeNames.get("frame") ?? "Frame";
-                const rawFrame = await queryElementAttribute(
-                  pe,
-                  attrName,
-                  Math.min(stepTimeoutMs, remainingMs()),
-                  signal,
-                );
-                const rect = parseAxRect(rawFrame);
-                if (rect) {
-                  element.frame = rect;
-                  element.center = [
-                    Math.floor(rect.x + rect.width / 2),
-                    Math.floor(rect.y + rect.height / 2),
-                  ];
-                }
-              } catch {
-                if (signal?.aborted) throw createAbortError(signal);
-              }
-            }
-
-            if (!element.id && remainingMs() > 0) {
-              try {
-                const attrName = parsed.attributeNames.get("identifier") ?? "Identifier";
-                const rawId = await queryElementAttribute(
-                  pe,
-                  attrName,
-                  Math.min(stepTimeoutMs, remainingMs()),
-                  signal,
-                );
-                const idText = valueToText(rawId).trim();
-                if (idText) {
-                  element.id = idText;
-                }
-              } catch {
-                if (signal?.aborted) throw createAbortError(signal);
-              }
-            }
-
-            if ((!element.traits || element.traits.length === 0) && remainingMs() > 0) {
-              try {
-                const attrName = parsed.attributeNames.get("traits") ?? "Traits";
-                const rawTraits = await queryElementAttribute(
-                  pe,
-                  attrName,
-                  Math.min(stepTimeoutMs, remainingMs()),
-                  signal,
-                );
-                const traits = parseTraitsList(rawTraits);
-                if (traits.length > 0) {
-                  element.traits = traits;
-                }
-              } catch {
-                if (signal?.aborted) throw createAbortError(signal);
-              }
-            }
-
-            const recomputed = computeInteractionFlags({
-              traits: element.traits ?? [],
-              role: parsed.role,
-              hasSettable: parsed.hasSettable,
-              hasAction: parsed.hasAction,
-              enabledRaw: parsed.enabledRaw,
-            });
-            element.clickable = recomputed.clickable;
-            element.editable = recomputed.editable;
-            if (recomputed.editable && parsed.rawValue && element.text !== parsed.rawValue) {
-              element.text = parsed.rawValue;
-              element.desc =
-                parsed.spokenDescription && parsed.spokenDescription !== element.text
-                  ? parsed.spokenDescription
-                  : element.rawLabel && element.rawLabel !== element.text
-                    ? element.rawLabel
-                    : "";
-            }
-          }
-
           elements.push(element);
         }
 
-        const appLeft = remainingMs();
-        const app =
-          lastFrontmostApp ??
-          (appLeft > 50
-            ? await resolveFrontmostApp(Math.min(stepTimeoutMs, appLeft), signal)
-            : null);
-
-        return { elements, app };
+        return { elements, app: null };
       } finally {
         if (open) {
           try {
@@ -3065,34 +2670,6 @@ export async function connectAxAudit(
           } catch {}
         }
       }
-    },
-
-    async frontmostApp(timeoutMs = DEFAULT_RPC_TIMEOUT_MS): Promise<string | null> {
-      return resolveFrontmostApp(timeoutMs);
-    },
-
-    async setElementValue(platformElement: Uint8Array, value: string): Promise<void> {
-      await dispatchWithReply(
-        "deviceElement:setValue:attribute:",
-        [
-          makeAxElementEnvelope(platformElement),
-          makePassthroughEnvelope(value),
-          makeAxAttributeEnvelope("Value", { settable: true }),
-        ],
-        DEFAULT_RPC_TIMEOUT_MS,
-      );
-    },
-
-    async performActivate(platformElement: Uint8Array): Promise<void> {
-      await dispatchWithReply(
-        "deviceElement:performAction:withValue:",
-        [
-          makeAxElementEnvelope(platformElement),
-          makeAxAttributeEnvelope(AX_ACTION_ACTIVATE, { performsAction: true }),
-          makePassthroughEnvelope(null),
-        ],
-        DEFAULT_RPC_TIMEOUT_MS,
-      );
     },
 
     close(): void {

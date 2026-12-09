@@ -293,6 +293,25 @@ export type IosAxSnapshot = {
   app: string | null;
 };
 
+export type ConnectAxAuditOptions = {
+  timeoutMs?: number;
+  signal?: AbortSignal;
+  rsdCheckin?: boolean;
+};
+
+export type AxSnapshotOptions = {
+  maxElements?: number;
+  stepTimeoutMs?: number;
+  totalTimeoutMs?: number;
+  signal?: AbortSignal;
+};
+
+export type AxAuditSession = {
+  readonly isOpen: boolean;
+  snapshot(options?: AxSnapshotOptions): Promise<IosAxSnapshot>;
+  close(): void;
+};
+
 export type IosDisplayInfo = {
   nativeWidth: number;
   nativeHeight: number;

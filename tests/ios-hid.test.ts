@@ -1159,7 +1159,6 @@ test("resolveEndpoint discovers and caches axAuditPort, refreshes on forceRefres
     expect(devicectlCalls).toBe(1);
     expect(deviceInfoServer.receivedMessages).toHaveLength(0);
 
-    // When devicectl is unavailable (e.g. Linux), getLockState falls back to RemoteXPC
     const unavailableDevicectl = async () => null;
     expect(
       await iosHid.getLockState(udid, undefined, { devicectlRunner: unavailableDevicectl }),

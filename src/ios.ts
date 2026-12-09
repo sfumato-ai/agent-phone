@@ -15,6 +15,7 @@ import { dirname, join, resolve } from "node:path";
 import { promisify } from "node:util";
 import { SaxesParser } from "saxes";
 import * as appleDevices from "./apple-devices";
+import { isValidHttpUrl } from "./devices";
 import * as env from "./env";
 import * as iosAx from "./ios-ax";
 import * as iosHid from "./ios-hid";
@@ -246,22 +247,6 @@ function matchesSelector(control: ParsedControl, selector?: Selector): boolean {
     return false;
   }
   return true;
-}
-
-function isValidHttpUrl(value: string): boolean {
-  if (!value || value.length > 2048 || /\s/.test(value)) return false;
-  for (let i = 0; i < value.length; i++) {
-    const code = value.charCodeAt(i);
-    if (code <= 0x1f || code === 0x7f) return false;
-  }
-  try {
-    const parsed = new URL(value);
-    return (
-      (parsed.protocol === "http:" || parsed.protocol === "https:") && parsed.hostname.length > 0
-    );
-  } catch {
-    return false;
-  }
 }
 
 type Element = {
@@ -814,15 +799,17 @@ export class IPhone implements Phone {
 
   private async resolveAxEndpoint(
     forceRefresh = false,
-  ): Promise<{ host: string; port: number } | undefined> {
+  ): Promise<{ host: string; port: number; refreshed: boolean } | undefined> {
     if (!this.hidEnabled()) return undefined;
     try {
+      let refreshed = forceRefresh;
       let endpoint = await iosHid.resolveEndpoint(this.udid, { forceRefresh });
       if (!endpoint.axAuditPort && !forceRefresh) {
+        refreshed = true;
         endpoint = await iosHid.resolveEndpoint(this.udid, { forceRefresh: true });
       }
       if (!endpoint.axAuditPort) return undefined;
-      return { host: endpoint.host, port: endpoint.axAuditPort };
+      return { host: endpoint.host, port: endpoint.axAuditPort, refreshed };
     } catch {
       return undefined;
     }
@@ -836,8 +823,8 @@ export class IPhone implements Phone {
     const readOnce = async (host: string, port: number): Promise<ParsedControl[]> => {
       const ax = await iosAx.connectAxAudit(host, port);
       try {
-        const snap = await ax.snapshot();
-        return snap.elements.filter((control) => matchesSelector(control, selector));
+        const snapshot = await ax.snapshot();
+        return snapshot.elements.filter((control) => matchesSelector(control, selector));
       } finally {
         ax.close();
       }
@@ -851,30 +838,40 @@ export class IPhone implements Phone {
       }
     }
 
-    let endpoint: { host: string; axAuditPort?: number } | undefined;
-    let refreshed = false;
-    try {
-      endpoint = await iosHid.resolveEndpoint(this.udid);
-      if (!endpoint.axAuditPort) {
-        refreshed = true;
-        endpoint = await iosHid.resolveEndpoint(this.udid, { forceRefresh: true });
-      }
-    } catch {
-      return undefined;
-    }
-    if (!endpoint.axAuditPort) return undefined;
+    const endpoint = await this.resolveAxEndpoint();
+    if (!endpoint) return undefined;
 
     try {
-      return await readOnce(endpoint.host, endpoint.axAuditPort);
+      return await readOnce(endpoint.host, endpoint.port);
     } catch {
-      if (refreshed) return undefined;
+      if (endpoint.refreshed) return undefined;
+      const fresh = await this.resolveAxEndpoint(true);
+      if (!fresh) return undefined;
       try {
-        const fresh = await iosHid.resolveEndpoint(this.udid, { forceRefresh: true });
-        if (!fresh.axAuditPort) return undefined;
-        return await readOnce(fresh.host, fresh.axAuditPort);
+        return await readOnce(fresh.host, fresh.port);
       } catch {
         return undefined;
       }
+    }
+  }
+
+  private async tapPointWithHid(
+    x: number,
+    y: number,
+    beforeInput?: () => Promise<void>,
+  ): Promise<boolean> {
+    if (!this.hidEnabled()) return false;
+    const points = await this.resolveHidScreenPoints();
+    if (!points) return false;
+    const client = await this.ensureHidClient().catch(() => undefined);
+    if (!client) return false;
+    if (beforeInput) await beforeInput();
+    try {
+      await client.tap(x / points.width, y / points.height, 50);
+      return true;
+    } catch {
+      this.dropHidClient(client);
+      return false;
     }
   }
 
@@ -1615,26 +1612,17 @@ export class IPhone implements Phone {
           const axControls = await this.coreDeviceAxControls(selector);
           if (axControls !== undefined) {
             const target = one(axControls);
-            const points = await this.resolveHidScreenPoints();
-            if (points) {
-              const client = await this.ensureHidClient().catch(() => undefined);
-              if (client) {
-                await beforeInput();
-                try {
-                  await client.tap(
-                    target.center[0] / points.width,
-                    target.center[1] / points.height,
-                    50,
-                  );
-                  return toUiControl(target);
-                } catch {
-                  this.dropHidClient(client);
-                }
-                await this.ensureSession();
-                await this.sendPointerActions(target.center[0], target.center[1]);
-                return toUiControl(target);
-              }
+            if (target.center[0] === 0 && target.center[1] === 0) {
+              throw new Error(
+                "iOS AXAuditDaemon omitted frame bounds for this control. Take a screenshot and tap screen-point coordinates.",
+              );
             }
+            if (await this.tapPointWithHid(target.center[0], target.center[1], beforeInput)) {
+              return toUiControl(target);
+            }
+            await this.ensureSession();
+            await this.sendPointerActions(target.center[0], target.center[1]);
+            return toUiControl(target);
           }
         }
       }
@@ -1644,23 +1632,8 @@ export class IPhone implements Phone {
         if (parsed !== undefined) {
           const target = one(parsed);
           await beforeInput();
-          if (this.hidEnabled()) {
-            const points = await this.resolveHidScreenPoints();
-            if (points) {
-              const client = await this.ensureHidClient().catch(() => undefined);
-              if (client) {
-                try {
-                  await client.tap(
-                    target.center[0] / points.width,
-                    target.center[1] / points.height,
-                    50,
-                  );
-                  return toUiControl(target);
-                } catch {
-                  this.dropHidClient(client);
-                }
-              }
-            }
+          if (await this.tapPointWithHid(target.center[0], target.center[1])) {
+            return toUiControl(target);
           }
           await this.sendPointerActions(target.center[0], target.center[1]);
           return toUiControl(target);

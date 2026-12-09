@@ -2,7 +2,7 @@
 import { parseArgs } from "node:util";
 import * as adb from "./adb";
 import { resolveKey } from "./android";
-import { parseDeviceTarget } from "./devices";
+import { isValidHttpUrl, parseDeviceTarget } from "./devices";
 import { validateIosRemotePath } from "./ios";
 import { execute } from "./manager";
 import { startWatchServer } from "./watch";
@@ -22,13 +22,13 @@ Commands below take SERIAL and --why TASK.
   screenshot FILE.jpg          save the screen
   find LABEL | --id ID         show one matching element
   wait LABEL | --id ID         wait for a match (10 seconds)
-  open APP|URL [--fresh] [--url URL]  launch an app (stop first with --fresh) or open a URL
+  open APP|URL [--fresh] [--url URL]  launch an app, stop first with --fresh, or open a URL
   tap LABEL | --id ID | X Y           tap an element or a point
   set-text TEXT [--id ID]             replace text in the selected or focused field
-  paste TEXT                          set the device clipboard text (iOS CoreDevice)
-  swipe X1 Y1 X2 Y2                   swipe between two points (300 ms)
-  key KEY [--meta N]                  send a key (HOME, BACK, LOCK, UNLOCK, WAKEUP, SLEEP, VOLUME_UP, or 0-400)
-  push LOCAL REMOTE [--scan]          push a file onto the phone (--scan updates Gallery/Photos)
+  paste TEXT                          set the clipboard text on CoreDevice iOS
+  swipe X1 Y1 X2 Y2                   swipe between two points in 300 ms
+  key KEY [--meta N]                  send HOME, BACK, LOCK, UNLOCK, WAKEUP, SLEEP, VOLUME_UP, or 0-400
+  push LOCAL REMOTE [--scan]          push a file onto the phone, --scan updates Gallery or Photos
   pull REMOTE LOCAL                   pull a file from the phone
 
 Use -- before positional text starting with a dash.`;
@@ -131,22 +131,6 @@ function validateRemotePathFor(remotePath: string, serial?: string): void {
     throw new UsageError(
       "Remote path must be an absolute path without control characters or '..'.",
     );
-  }
-}
-
-function isValidHttpUrl(value: string): boolean {
-  if (!value || value.length > 2048 || /\s/.test(value)) return false;
-  for (let i = 0; i < value.length; i++) {
-    const code = value.charCodeAt(i);
-    if (code <= 0x1f || code === 0x7f) return false;
-  }
-  try {
-    const parsed = new URL(value);
-    return (
-      (parsed.protocol === "http:" || parsed.protocol === "https:") && parsed.hostname.length > 0
-    );
-  } catch {
-    return false;
   }
 }
 

@@ -7,10 +7,10 @@ import {
   DTX_MAGIC,
   DTX_MSG_DATA,
   DTX_MSG_DISPATCH,
-  DTX_MSG_ERROR,
   DTX_MSG_OBJECT,
   DTX_MSG_OK,
   DTX_PRIM_INT64_ALT,
+  DTX_PRIM_NULL,
   DTX_PRIMITIVE_DICT_MAGIC,
   type DtxDecodedMessage,
   DtxFrameReader,
@@ -133,18 +133,17 @@ test("bplist00 handles 2-byte objectRefSize (>256 objects) and float32 (0x22) de
   expect(encoded[trailerOffset + 7]).toBe(2);
   expect(decodeBplist(encoded)).toEqual(manyStrings);
 
-  // Hand-built minimal bplist00 with single 0x22 float32 object (value 1.5)
   const float32Plist = new Uint8Array(8 + 5 + 1 + 32);
   float32Plist.set(new TextEncoder().encode("bplist00"), 0);
   float32Plist[8] = 0x22;
   const view = new DataView(float32Plist.buffer);
   view.setFloat32(9, 1.5, false);
-  float32Plist[13] = 8; // offset table: object 0 at offset 8
-  float32Plist[14 + 6] = 1; // offsetIntSize
-  float32Plist[14 + 7] = 1; // objectRefSize
-  view.setBigUint64(14 + 8, 1n, false); // numObjects
-  view.setBigUint64(14 + 16, 0n, false); // topObject
-  view.setBigUint64(14 + 24, 13n, false); // offsetTableOffset
+  float32Plist[13] = 8;
+  float32Plist[14 + 6] = 1;
+  float32Plist[14 + 7] = 1;
+  view.setBigUint64(14 + 8, 1n, false);
+  view.setBigUint64(14 + 16, 0n, false);
+  view.setBigUint64(14 + 24, 13n, false);
 
   expect(decodeBplist(float32Plist)).toBe(1.5);
 });
@@ -153,12 +152,11 @@ test("bplist00 rejects corrupt header, truncated buffer, and cyclic references",
   expect(() => decodeBplist(new Uint8Array(10))).toThrow();
   expect(() => decodeBplist(new TextEncoder().encode("notplist".padEnd(64, "x")))).toThrow();
 
-  // Cyclic bplist00 where object 0 (array) references object 0
   const cyclic = new Uint8Array(8 + 2 + 1 + 32);
   cyclic.set(new TextEncoder().encode("bplist00"), 0);
-  cyclic[8] = 0xa1; // array length 1
-  cyclic[9] = 0x00; // ref -> 0
-  cyclic[10] = 8; // offset 0 -> 8
+  cyclic[8] = 0xa1;
+  cyclic[9] = 0x00;
+  cyclic[10] = 8;
   const view = new DataView(cyclic.buffer);
   cyclic[11 + 6] = 1;
   cyclic[11 + 7] = 1;
@@ -190,7 +188,6 @@ test("NSKeyedArchiver round-trips standard types and unarchives custom ObjC clas
   expect((unarchived.when as Date).toISOString()).toBe("2025-11-01T08:00:00.000Z");
   expect(unarchived.items).toEqual(["one", 2, false, { nestedKey: "nestedVal" }]);
 
-  // Hand-built NSKeyedArchiver with NSMutableData, NSMutableString, custom class, and cycle
   const customBplist = encodeBplist({
     $version: 100_000,
     $archiver: "NSKeyedArchiver",
@@ -258,24 +255,28 @@ test("PrimitiveDictionary encodes and decodes all type codes including alt i64",
   expect(decoded[5]).toEqual({ key: "ratio", value: { type: "f64", value: -98.75 } });
   expect(decoded[6]).toEqual({ key: null, value: { type: "null" } });
 
-  // Verify decoding alt int64 code (4) as well
   const altBuf = new Uint8Array(16 + 4 + 12);
   const altView = new DataView(altBuf.buffer);
   altView.setUint32(0, DTX_PRIMITIVE_DICT_MAGIC, true);
   altView.setBigUint64(8, 16n, true);
-  altView.setUint32(16, 10, true); // PNULL key
+  altView.setUint32(16, DTX_PRIM_NULL, true);
   altView.setUint32(20, DTX_PRIM_INT64_ALT, true);
   altView.setBigInt64(24, -999_999_999_999n, true);
   expect(decodePrimitiveDictionary(altBuf)).toEqual([
     { key: null, value: { type: "i64", value: -999_999_999_999n } },
   ]);
 
-  // Verify real iOS 18.7 PrimitiveDictionary magic 0x3f0 (same low byte 0xf0)
   const ios18Buf = encodePrimitiveDictionary([{ key: "k", value: { type: "i32", value: 157 } }]);
-  new DataView(ios18Buf.buffer, ios18Buf.byteOffset, ios18Buf.byteLength).setUint32(0, 0x3f0, true);
-  expect(decodePrimitiveDictionary(ios18Buf)).toEqual([
-    { key: "k", value: { type: "i32", value: 157 } },
-  ]);
+  for (const magic of [0x3f0, 0x29f0]) {
+    new DataView(ios18Buf.buffer, ios18Buf.byteOffset, ios18Buf.byteLength).setUint32(
+      0,
+      magic,
+      true,
+    );
+    expect(decodePrimitiveDictionary(ios18Buf)).toEqual([
+      { key: "k", value: { type: "i32", value: 157 } },
+    ]);
+  }
 
   const badMagicBuf = ios18Buf.slice();
   new DataView(badMagicBuf.buffer).setUint32(0, 0x3f1, true);
@@ -308,7 +309,6 @@ test("DTX framing round-trips single-fragment, Apple header-only multi-fragment,
     { ObjectType: "passthrough", Value: { direction: 5, includeContainers: 1 } },
   ]);
 
-  // Multi-fragment (Apple header-only fragment 0) fed 1 byte at a time
   const largePayload = "X".repeat(300);
   const fragments = encodeDtxFragments(
     {
@@ -334,7 +334,6 @@ test("DTX framing round-trips single-fragment, Apple header-only multi-fragment,
   expect(collected[0]?.conversationIndex).toBe(1);
   expect(collected[0]?.object).toEqual({ big: largePayload, count: 3 });
 
-  // Multi-fragment with data-bearing fragment 0 (payload split across fragment 0 and fragment 1)
   const fullSingle = encodeDtxMessage({
     identifier: 22,
     conversationIndex: 0,
@@ -488,7 +487,6 @@ test("deserializeAxObject and parseAxFocusToElement map buttons, text fields, la
     traits: ["Button"],
   });
 
-  // Editable text field with SettableValue_v1 and Focused=1
   const textFieldFocus = {
     ObjectType: "AXAuditInspectorFocus_v1",
     Value: {
@@ -521,7 +519,7 @@ test("deserializeAxObject and parseAxFocusToElement map buttons, text fields, la
               },
               {
                 ObjectType: "AXAuditElementAttribute_v1",
-                Value: { AttributeNameValue_v1: "Traits", Value_v1: 0x0400 }, // SearchField bit
+                Value: { AttributeNameValue_v1: "Traits", Value_v1: 0x0400 },
               },
               {
                 ObjectType: "AXAuditElementAttribute_v1",
@@ -543,7 +541,6 @@ test("deserializeAxObject and parseAxFocusToElement map buttons, text fields, la
   expect(textFieldEl?.center).toEqual([195, 100]);
   expect(textFieldEl?.traits).toEqual(["SearchField"]);
 
-  // Disabled element is not clickable; static text with no id/actions is not clickable
   const disabledFocus = {
     ObjectType: "AXAuditInspectorFocus_v1",
     Value: {
@@ -565,7 +562,6 @@ test("deserializeAxObject and parseAxFocusToElement map buttons, text fields, la
   expect(parseAxFocusToElement(staticLabelFocus)?.clickable).toBe(false);
   expect(parseAxFocusToElement(staticLabelFocus)?.editable).toBe(false);
 
-  // Real iOS 18.7 shape: AccessibilityIdentifier_v1 + captionText role suffixes + AXAction-2010
   const multiPartButton = parseAxFocusToElement({
     ObjectType: "AXAuditInspectorFocus_v1",
     Value: {
@@ -690,7 +686,7 @@ async function waitFor(condition: () => boolean, timeoutMs = 1_000): Promise<voi
   throw new Error("Timed out waiting for condition.");
 }
 
-test("connectAxAudit performs RSDCheckin, replies 157 to hostApiVersion, walks with direction 4, skips per-element RPCs by default, supports fetchMissingAttributes, and sends devicePerformFinalCleanup", async () => {
+test("connectAxAudit performs RSDCheckin, replies 157 to hostApiVersion, walks with direction 4, and sends devicePerformFinalCleanup", async () => {
   const pe0 = new Uint8Array([0x10, 0x00, 0x00, 0x01]);
   const pe1 = new Uint8Array([0x10, 0x00, 0x00, 0x02]);
   const pe2 = new Uint8Array([0x10, 0x00, 0x00, 0x03]);
@@ -700,15 +696,11 @@ test("connectAxAudit performs RSDCheckin, replies 157 to hostApiVersion, walks w
   const receivedAcks: DtxDecodedMessage[] = [];
   const receivedReplies: DtxDecodedMessage[] = [];
   const moveDirections: number[] = [];
-  const valueForAttributeCalls: string[] = [];
-  const setValueCalls: Array<{ pe: Uint8Array; value: unknown; attr: unknown }> = [];
-  const activateCalls: Array<{ pe: Uint8Array; action: unknown }> = [];
   let focusIndex = -1;
   let serverMessageId = 100;
   let hostApiVersionId = 0;
 
   const focuses = [
-    // Element 0: real iOS 18.7 shape with AccessibilityIdentifier_v1 and captionText role suffix
     {
       ObjectType: "AXAuditInspectorFocus_v1",
       Value: {
@@ -742,7 +734,6 @@ test("connectAxAudit performs RSDCheckin, replies 157 to hostApiVersion, walks w
         ],
       },
     },
-    // Element 1: missing Frame, Identifier, Traits -> only fetched when fetchMissingAttributes is true
     {
       ObjectType: "AXAuditInspectorFocus_v1",
       Value: {
@@ -769,7 +760,6 @@ test("connectAxAudit performs RSDCheckin, replies 157 to hostApiVersion, walks w
         ],
       },
     },
-    // Element 2: delivered via multi-fragment DTX dispatch
     {
       ObjectType: "AXAuditInspectorFocus_v1",
       Value: {
@@ -803,19 +793,6 @@ test("connectAxAudit performs RSDCheckin, replies 157 to hostApiVersion, walks w
         }
         if (msg.msgType !== DTX_MSG_DISPATCH || !msg.selector) continue;
         receivedSelectors.push(msg.selector);
-
-        if (msg.selector === "deviceSetAppMonitoringEnabled:") {
-          socket.write(
-            encodeDtxDispatch(
-              serverMessageId++,
-              0,
-              "deviceFrontmostAppPidDidUpdate:frontmostAppPid:",
-              [{ ObjectType: "passthrough", Value: "com.example.DemoApp" }, 4242],
-              false,
-            ),
-          );
-          continue;
-        }
 
         if (msg.selector === "deviceInspectorMoveWithOptions:") {
           const opts = deserializeAxObject(msg.auxValues[0]) as { direction?: number };
@@ -851,83 +828,6 @@ test("connectAxAudit performs RSDCheckin, replies 157 to hostApiVersion, walks w
               ),
             );
           }
-          continue;
-        }
-
-        if (msg.selector === "deviceElement:valueForAttribute:") {
-          const el = deserializeAxObject(msg.auxValues[0]) as { platformElement?: Uint8Array };
-          const attr = deserializeAxObject(msg.auxValues[1]) as { attributeName?: string };
-          if (attr.attributeName) valueForAttributeCalls.push(attr.attributeName);
-          const isPe1 =
-            el.platformElement !== undefined &&
-            el.platformElement.byteLength === pe1.byteLength &&
-            el.platformElement.every((b, idx) => b === pe1[idx]);
-          let replyVal: unknown = null;
-          if (isPe1) {
-            if (attr.attributeName === "Frame") replyVal = "{{20, 180}, {300, 44}}";
-            if (attr.attributeName === "Identifier") replyVal = "email_input";
-            if (attr.attributeName === "Traits") replyVal = ["TextField"];
-          }
-          socket.write(
-            encodeDtxMessage({
-              identifier: msg.identifier,
-              conversationIndex: 1,
-              channelCode: msg.channelCode,
-              msgType: DTX_MSG_OBJECT,
-              object: { ObjectType: "passthrough", Value: replyVal },
-            }),
-          );
-          continue;
-        }
-
-        if (msg.selector === "deviceElement:setValue:attribute:") {
-          const el = deserializeAxObject(msg.auxValues[0]) as { platformElement?: Uint8Array };
-          const val = deserializeAxObject(msg.auxValues[1]);
-          const attr = deserializeAxObject(msg.auxValues[2]);
-          if (el.platformElement) {
-            setValueCalls.push({ pe: el.platformElement, value: val, attr });
-          }
-          if (val === "__fail__") {
-            socket.write(
-              encodeDtxMessage({
-                identifier: msg.identifier,
-                conversationIndex: 1,
-                channelCode: msg.channelCode,
-                msgType: DTX_MSG_ERROR,
-                object: {
-                  NSDomain: "AXAuditErrorDomain",
-                  NSCode: 42,
-                  NSUserInfo: { NSLocalizedDescription: "Attribute not settable" },
-                },
-              }),
-            );
-          } else {
-            socket.write(
-              encodeDtxMessage({
-                identifier: msg.identifier,
-                conversationIndex: 1,
-                channelCode: msg.channelCode,
-                msgType: DTX_MSG_OK,
-              }),
-            );
-          }
-          continue;
-        }
-
-        if (msg.selector === "deviceElement:performAction:withValue:") {
-          const el = deserializeAxObject(msg.auxValues[0]) as { platformElement?: Uint8Array };
-          const action = deserializeAxObject(msg.auxValues[1]);
-          if (el.platformElement) {
-            activateCalls.push({ pe: el.platformElement, action });
-          }
-          socket.write(
-            encodeDtxMessage({
-              identifier: msg.identifier,
-              conversationIndex: 1,
-              channelCode: msg.channelCode,
-              msgType: DTX_MSG_OK,
-            }),
-          );
         }
       }
     };
@@ -949,7 +849,6 @@ test("connectAxAudit performs RSDCheckin, replies 157 to hostApiVersion, walks w
         const trailing = rsdBuf.subarray(4 + len);
         rsdDone = true;
 
-        // Send RSDCheckin ack + StartService ack + trailing DTX capabilities & hostApiVersion in one write
         const rsdAck = frameXmlPlist(
           '<?xml version="1.0" encoding="UTF-8"?><plist version="1.0"><dict><key>MessageType</key><string>RSDCheckin</string></dict></plist>',
         );
@@ -989,22 +888,17 @@ test("connectAxAudit performs RSDCheckin, replies 157 to hostApiVersion, walks w
   expect(receivedRsdXmls[0]).toContain("<key>Request</key><string>RSDCheckin</string>");
   expect(receivedRsdXmls[0]).toContain("<key>Label</key><string>agent-phone</string>");
 
-  // Default fast snapshot: skips per-element valueForAttribute RPCs, walks with direction 4, cleans up
   const fastSnap = await session.snapshot({
     maxElements: 10,
     stepTimeoutMs: 1_000,
     totalTimeoutMs: 5_000,
   });
-  expect(fastSnap.app).toBe("com.example.DemoApp");
+  expect(fastSnap.app).toBeNull();
   expect(fastSnap.elements).toHaveLength(3);
 
-  // Client must NEVER initiate _notifyOfPublishedCapabilities: on real iOS 18.7 axAuditDaemon
   expect(receivedSelectors).not.toContain("_notifyOfPublishedCapabilities:");
-  // Move sequence: always direction 4 (Next) from step 0 until looping back to pe0
   expect(moveDirections).toEqual([4, 4, 4, 4]);
-  expect(valueForAttributeCalls).toHaveLength(0);
   expect(receivedSelectors).toContain("deviceInspectorShowVisuals:");
-  expect(receivedSelectors).toContain("deviceSetAppMonitoringEnabled:");
   expect(receivedSelectors).toContain("deviceInspectorSetMonitoredEventType:");
   await waitFor(() => receivedSelectors.includes("devicePerformFinalCleanup"));
   expect(receivedSelectors).toContain("devicePerformFinalCleanup");
@@ -1055,93 +949,23 @@ test("connectAxAudit performs RSDCheckin, replies 157 to hostApiVersion, walks w
     traits: ["Header"],
   });
 
-  // Opt-in fetchMissingAttributes queries Frame, Identifier, and Traits for Element 1
-  focusIndex = -1;
-  const fullSnap = await session.snapshot({
-    maxElements: 10,
-    stepTimeoutMs: 1_000,
-    totalTimeoutMs: 5_000,
-    fetchMissingAttributes: true,
-  });
-  expect(valueForAttributeCalls).toContain("Frame");
-  expect(valueForAttributeCalls).toContain("Identifier");
-  expect(valueForAttributeCalls).toContain("Traits");
-  expect(fullSnap.elements[1]).toEqual({
-    text: "Email",
-    desc: "Email address",
-    id: "email_input",
-    center: [170, 202],
-    clickable: true,
-    focused: false,
-    rawLabel: "Email, Text field",
-    editable: true,
-    platformElement: pe1,
-    frame: { x: 20, y: 180, width: 300, height: 44 },
-    traits: ["TextField"],
-  });
-
-  expect(await session.frontmostApp()).toBe("com.example.DemoApp");
-
-  await session.setElementValue(pe1, "user@example.com");
-  expect(setValueCalls).toHaveLength(1);
-  expect(setValueCalls[0]?.pe).toEqual(pe1);
-  expect(setValueCalls[0]?.value).toBe("user@example.com");
-  expect((setValueCalls[0]?.attr as { attributeName?: string } | undefined)?.attributeName).toBe(
-    "Value",
-  );
-
-  await expect(session.setElementValue(pe1, "__fail__")).rejects.toThrow(/AXAuditErrorDomain/);
-
-  await session.performActivate(pe0);
-  expect(activateCalls).toHaveLength(1);
-  expect(activateCalls[0]?.pe).toEqual(pe0);
-  expect((activateCalls[0]?.action as { attributeName?: string } | undefined)?.attributeName).toBe(
-    "AXAction-2010",
-  );
-
   session.close();
   expect(session.isOpen).toBe(false);
-  await expect(session.performActivate(pe0)).rejects.toThrow(/closed/i);
+  await expect(session.snapshot()).rejects.toThrow(/closed/i);
 });
 
-test("frontmostApp falls back to deviceRunningApplications, RSDCheckin errors reject cleanly, and handshake times out on silent peer", async () => {
-  const { port: appsPort } = await startTcpServer((socket) => {
-    const reader = new DtxFrameReader();
-    // With rsdCheckin: false, server immediately sends capabilities on TCP accept
+test("connectAxAudit handles rsdCheckin false, rejects RSDCheckin errors, times out on silent peer, and honors AbortSignal", async () => {
+  const { port: directPort } = await startTcpServer((socket) => {
     socket.write(encodeDtxDispatch(50, 0, "_notifyOfPublishedCapabilities:", [{}], false));
-    socket.on("data", (chunk: Buffer) => {
-      for (const msg of reader.push(
-        new Uint8Array(chunk.buffer, chunk.byteOffset, chunk.byteLength),
-      )) {
-        if (msg.selector === "deviceRunningApplications") {
-          socket.write(
-            encodeDtxMessage({
-              identifier: msg.identifier,
-              conversationIndex: 1,
-              channelCode: 0,
-              msgType: DTX_MSG_OBJECT,
-              object: {
-                ObjectType: "passthrough",
-                Value: [
-                  { bundleIdentifier: "com.apple.springboard", pid: 100, frontmost: false },
-                  { bundleIdentifier: "com.apple.Preferences", pid: 200, frontmost: true },
-                ],
-              },
-            }),
-          );
-        }
-      }
-    });
   });
 
-  const session = await connectAxAudit("127.0.0.1", appsPort, {
+  const session = await connectAxAudit("127.0.0.1", directPort, {
     timeoutMs: 1_500,
     rsdCheckin: false,
   });
-  expect(await session.frontmostApp(1_000)).toBe("com.apple.Preferences");
+  expect(session.isOpen).toBe(true);
   session.close();
 
-  // Server returns RSDCheckin error plist -> connectAxAudit rejects with error detail
   const { port: errorPort } = await startTcpServer((socket) => {
     socket.once("data", () => {
       socket.write(
@@ -1155,13 +979,11 @@ test("frontmostApp falls back to deviceRunningApplications, RSDCheckin errors re
     /RSDCheckin failed: InvalidService/,
   );
 
-  // Silent server -> connectAxAudit rejects on timeout
   const { port: silentPort } = await startTcpServer((_socket) => {});
   await expect(connectAxAudit("127.0.0.1", silentPort, { timeoutMs: 120 })).rejects.toThrow(
     /timed out/i,
   );
 
-  // Pre-aborted AbortSignal rejects immediately
   const abortController = new AbortController();
   abortController.abort(new Error("user cancelled"));
   await expect(

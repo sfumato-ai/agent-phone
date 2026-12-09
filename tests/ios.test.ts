@@ -2265,11 +2265,9 @@ test("IPhone reuses persistent HID client across commands, reconnects if closed,
     const p = new IPhone(udid, true);
     await p.drive("tap", ["207", "448"], undefined, beforeInput);
     await p.drive("key", ["HOME"], undefined, beforeInput);
-    // Simulate remote peer closing the persistent connection before next command.
     openState = false;
     await p.drive("tap", ["207", "448"], undefined, beforeInput);
     await p.close();
-    // Second close is a safe no-op.
     await p.close();
 
     expect(connectCount).toBe(2);
@@ -2342,7 +2340,6 @@ test("Zero-WDA state uses getLockState and getDisplayInfo without Appium, and lo
         keyboard: false,
       });
 
-      // Partial success: display fails, lock state succeeds.
       displayReply = new Error("display_unavailable");
       lockReply = { locked: true, passcodeRequired: true, unlockedSinceBoot: true };
       expect(await p1.drive("state", [], undefined, beforeInput)).toEqual({
@@ -2352,7 +2349,6 @@ test("Zero-WDA state uses getLockState and getDisplayInfo without Appium, and lo
         keyboard: false,
       });
 
-      // Locked phone fails with explicit device_locked instead of Appium error on ui, wait, and set-text.
       await expect(p1.drive("ui", [], undefined, beforeInput)).rejects.toThrow(
         "device_locked: Unlock the iPhone before sending input.",
       );
@@ -2423,9 +2419,22 @@ test("Zero-WDA ui, find, wait, and selector tap run over CoreDevice AXAuditDaemo
         Traits: ["Header"],
       },
     },
+    {
+      ObjectType: "AXAuditInspectorFocus_v1",
+      Value: {
+        CaptionTextValue_v1: "Share, Button",
+        SpokenDescriptionValue_v1: "Share, Button",
+        ElementValue_v1: {
+          ObjectType: "AXAuditElement_v1",
+          Value: {
+            PlatformElementValue_v1: new Uint8Array([9, 10, 11, 12]),
+            AccessibilityIdentifier_v1: "share_no_bounds",
+          },
+        },
+      },
+    },
   ];
 
-  // Connection 0 (first wait poll) shows Loading; connections 1+ show Sign In + Settings.
   const axServer = await startMockAxAuditServer((connIdx) =>
     connIdx === 0 ? initialFocuses : readyFocuses,
   );
@@ -2439,7 +2448,6 @@ test("Zero-WDA ui, find, wait, and selector tap run over CoreDevice AXAuditDaemo
   });
   const resolveSpy = spyOn(iosHid, "resolveEndpoint").mockImplementation(async (_u, options) => {
     resolveCalls += 1;
-    // First unforced call omits axAuditPort to verify forceRefresh retry.
     if (!options?.forceRefresh && resolveCalls === 1) {
       return { host: "127.0.0.1", rsdPort: 58783, indigoPort: 58901 };
     }
@@ -2500,9 +2508,16 @@ test("Zero-WDA ui, find, wait, and selector tap run over CoreDevice AXAuditDaemo
           clickable: false,
           focused: false,
         },
+        {
+          text: "Share",
+          desc: "Share, Button",
+          id: "share_no_bounds",
+          center: [0, 0],
+          clickable: true,
+          focused: false,
+        },
       ]);
 
-      // find matches text, desc, and id
       expect(await p.drive("find", [], { text: "Sign In" }, beforeInput)).toMatchObject({
         id: "sign_in_btn",
       });
@@ -2514,10 +2529,14 @@ test("Zero-WDA ui, find, wait, and selector tap run over CoreDevice AXAuditDaemo
         matches: 0,
       });
 
-      // Selector tap runs zero-WDA via AX + IndigoHID with 50ms hold.
       const tapped = await p.drive("tap", [], { id: "sign_in_btn" }, beforeInput);
       expect(tapped).toMatchObject({ id: "sign_in_btn", center: [200, 250] });
       expect(tapCalls).toEqual([{ x: 0.5, y: 250 / 800, holdMs: 50 }]);
+
+      await expect(p.drive("tap", [], { id: "share_no_bounds" }, beforeInput)).rejects.toThrow(
+        "omitted frame bounds",
+      );
+      expect(tapCalls).toHaveLength(1);
     } finally {
       await p.close();
     }
@@ -2586,7 +2605,6 @@ test("Zero-WDA paste and open URL / --url route through CoreDevice PasteboardSer
       await p.close();
     }
 
-    // Simulator rejects paste cleanly.
     const sim = new IPhone("sim-paste", false);
     try {
       await expect(sim.drive("paste", ["hello"], undefined, beforeInput)).rejects.toThrow(

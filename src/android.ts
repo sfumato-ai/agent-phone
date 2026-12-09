@@ -2,6 +2,7 @@ import { resolve } from "node:path";
 import { SaxesParser } from "saxes";
 import * as adb from "./adb";
 import { AdbError } from "./adb";
+import { isValidHttpUrl } from "./devices";
 import type { ActionFlags, DeviceFacts, DeviceInfo, Phone, Selector } from "./types";
 import { UiAutomator } from "./uiautomator";
 
@@ -48,22 +49,6 @@ export function resolveKey(input: string): number {
 
 function shellQuote(value: string): string {
   return `'${value.replaceAll("'", "'\\''")}'`;
-}
-
-function isSafeHttpUrl(value: string): boolean {
-  if (!value || value.length > 2048 || /[\s"'`\\]/.test(value)) return false;
-  for (let i = 0; i < value.length; i++) {
-    const code = value.charCodeAt(i);
-    if (code <= 0x1f || code === 0x7f) return false;
-  }
-  try {
-    const parsed = new URL(value);
-    return (
-      (parsed.protocol === "http:" || parsed.protocol === "https:") && parsed.hostname.length > 0
-    );
-  } catch {
-    return false;
-  }
 }
 
 const FACTS_SCRIPT = [
@@ -252,7 +237,7 @@ export class Android implements Phone {
     if (command === "open") {
       const target = words[0] ?? "";
       if (/^https?:\/\//i.test(target)) {
-        if (flags.url !== undefined || !isSafeHttpUrl(target)) throw new Error("invalid_url");
+        if (flags.url !== undefined || !isValidHttpUrl(target)) throw new Error("invalid_url");
         await beforeInput();
         const { output, exit } = await adb.shell(
           this.serial,
@@ -262,7 +247,7 @@ export class Android implements Phone {
         return null;
       }
       if (!/^[a-zA-Z]\w*(\.\w+)+$/.test(target)) throw new Error("invalid_package");
-      if (flags.url !== undefined && !isSafeHttpUrl(flags.url)) throw new Error("invalid_url");
+      if (flags.url !== undefined && !isValidHttpUrl(flags.url)) throw new Error("invalid_url");
       await beforeInput();
       if (flags.fresh) {
         const stopped = await adb.shell(this.serial, `am force-stop ${target}`);
