@@ -27,8 +27,8 @@ jobs:
           fi
           echo "Verified tag $REF_NAME matches package.json version $TAG_VERSION"
 
-      - name: Install redis-server
-        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends redis-server
+      - name: Install redis-server and ffmpeg
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends redis-server ffmpeg
 
       - uses: oven-sh/setup-bun@v2
         with:

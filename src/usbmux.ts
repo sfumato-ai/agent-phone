@@ -1,4 +1,4 @@
-import { createConnection, type Socket } from "node:net";
+import { Socket } from "node:net";
 import { SaxesParser } from "saxes";
 import type { UsbmuxDevice, WdaResponse } from "./types";
 
@@ -174,7 +174,7 @@ function connectSocket(
   timeoutMs: number,
 ): Promise<Socket> {
   return new Promise((resolve, reject) => {
-    const socket = createConnection(target);
+    const socket = new Socket();
     let settled = false;
 
     const cleanup = () => {
@@ -206,6 +206,7 @@ function connectSocket(
     socket.on("connect", onConnect);
     socket.on("error", onError);
     socket.on("close", onClose);
+    socket.connect(target);
   });
 }
 
