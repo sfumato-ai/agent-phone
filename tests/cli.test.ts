@@ -2,7 +2,7 @@ import { expect, test } from "bun:test";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { plan } from "../src/cli";
+import { compileSteps, plan } from "../src/cli";
 
 const cli = join(import.meta.dir, "../agent-phone");
 
@@ -190,6 +190,7 @@ test("the executable shows help and version without Redis or a phone", async () 
   const result = await call("--help");
   expect(result.status).toBe(0);
   expect(result.output).toContain("agent-phone routine run");
+  expect(result.output).toContain("agent-phone batch SERIAL");
   expect(result.output).toContain("open APP|URL [--fresh] [--url URL]");
   expect(result.output).toContain("paste TEXT");
   expect(result.output).toContain("agent-phone --version");
@@ -256,4 +257,53 @@ test("a malformed later step prevents saving a routine", async () => {
   } finally {
     await rm(folder, { recursive: true, force: true });
   }
+});
+
+test("plan and compileSteps support --compact, --snapshot, sleep, and batch validation", () => {
+  const why = "--why=fast";
+  expect(plan(["snapshot", "emu", why, "--compact"])).toEqual(["ui", "emu", why, "--compact"]);
+  expect(plan(["tap", "emu", why, "--snapshot", "10", "20"])).toEqual([
+    "tap",
+    "emu",
+    why,
+    "--snapshot",
+    "--",
+    "10",
+    "20",
+  ]);
+  expect(plan(["swipe", "emu", why, "--snapshot", "1", "2", "3", "4"])).toEqual([
+    "swipe",
+    "emu",
+    why,
+    "--snapshot",
+    "--",
+    "1",
+    "2",
+    "3",
+    "4",
+  ]);
+  expect(plan(["open", "emu", why, "--fresh", "--snapshot", "com.apple.Preferences"])).toEqual([
+    "open",
+    "emu",
+    why,
+    "--fresh",
+    "--snapshot",
+    "--",
+    "com.apple.Preferences",
+  ]);
+  expect(
+    compileSteps([
+      ["tap", "207", "678"],
+      ["sleep", "250"],
+      ["tap", "About"],
+      ["snapshot", "--compact"],
+    ]),
+  ).toEqual([
+    ["tap", "--", "207", "678"],
+    ["sleep", "--", "250"],
+    ["tap", "--on", JSON.stringify({ text: "About" })],
+    ["ui", "--compact"],
+  ]);
+  expect(() => compileSteps([["sleep", "99999"]])).toThrow(/Step 1/);
+  expect(() => compileSteps([])).toThrow(/1 to 100/);
 });

@@ -52,6 +52,7 @@ const envKeys = [
   "AGENT_PHONE_IOS_DIRECT",
   "AGENT_PHONE_IOS_MJPEG",
   "AGENT_PHONE_IOS_HID",
+  "AGENT_PHONE_IOS_TAP_MS",
   "AGENT_PHONE_IOS_AUTOSTART",
   "XDG_CACHE_HOME",
   "AGENT_PHONE_IOS_TEAM_ID",
@@ -1831,9 +1832,9 @@ test("physical CLI key, selector tap, coordinate tap, and swipe use IndigoHID wh
     expect(hidActions).toEqual([
       { kind: "button", name: "home" },
       { kind: "flushAndClose", drainMs: 60 },
-      { kind: "tap", x: 0.5, y: 250 / 800, holdMs: 50 },
+      { kind: "tap", x: 0.5, y: 250 / 800, holdMs: 80 },
       { kind: "flushAndClose", drainMs: 60 },
-      { kind: "tap", x: 0.25, y: 0.5, holdMs: 50 },
+      { kind: "tap", x: 0.25, y: 0.5, holdMs: 80 },
       {
         kind: "drag",
         startX: 0.25,
@@ -1962,7 +1963,7 @@ test("physical CLI open, screenshot, tap X Y, swipe, and key run 100% zero-WDA v
     expect(displayInfoCalls).toBe(1);
     expect(hidConnectSpy).toHaveBeenCalledTimes(1);
     expect(hidActions).toEqual([
-      { kind: "tap", x: 0.5, y: 0.5, holdMs: 50 },
+      { kind: "tap", x: 0.5, y: 0.5, holdMs: 80 },
       {
         kind: "drag",
         startX: 100 / 414,
@@ -2273,10 +2274,10 @@ test("IPhone reuses persistent HID client across commands, reconnects if closed,
     expect(connectCount).toBe(2);
     expect(events).toEqual([
       "connect:1",
-      "tap:1:0.5:0.5:50",
+      "tap:1:0.5:0.5:80",
       "home:1",
       "connect:2",
-      "tap:2:0.5:0.5:50",
+      "tap:2:0.5:0.5:80",
       "flush:2:60",
     ]);
   } finally {
@@ -2531,7 +2532,7 @@ test("Zero-WDA ui, find, wait, and selector tap run over CoreDevice AXAuditDaemo
 
       const tapped = await p.drive("tap", [], { id: "sign_in_btn" }, beforeInput);
       expect(tapped).toMatchObject({ id: "sign_in_btn", center: [200, 250] });
-      expect(tapCalls).toEqual([{ x: 0.5, y: 250 / 800, holdMs: 50 }]);
+      expect(tapCalls).toEqual([{ x: 0.5, y: 250 / 800, holdMs: 80 }]);
 
       await expect(p.drive("tap", [], { id: "share_no_bounds" }, beforeInput)).rejects.toThrow(
         "omitted frame bounds",
@@ -2616,5 +2617,96 @@ test("Zero-WDA paste and open URL / --url route through CoreDevice PasteboardSer
   } finally {
     pasteSpy.mockRestore();
     launchSpy.mockRestore();
+  }
+});
+
+test("AGENT_PHONE_IOS_TAP_MS configures HID hold duration and .png screenshot writes PNG directly over live WDA", async () => {
+  const udid = "00008101-0001234500000999";
+  const pngBytes = Buffer.from(
+    "iVBORw0KGgoAAAANSUhEUgAAAAIAAAACCAIAAAD91JpzAAAAFklEQVQI12P8z8DAwMDAxMDAwMDAAAANHQEDK+mmyAAAAABJRU5ErkJggg==",
+    "base64",
+  );
+  const sockPath = join(cache, "usbmuxd-hybrid-shot");
+  let coreDeviceCaptureCalls = 0;
+  const tapHolds: Array<number | undefined> = [];
+
+  const mockMux = await startMockUsbmuxWda(sockPath, udid, ({ method, path }) => {
+    if (method === "GET" && path === "/status") {
+      return { sessionId: "wda-hybrid-1", value: { ready: true } };
+    }
+    if (method === "GET" && path === "/screenshot") {
+      return { value: pngBytes.toString("base64") };
+    }
+    if (method === "GET" && path === "/session/wda-hybrid-1/window/size") {
+      return { value: { width: 414, height: 896 } };
+    }
+    return { value: null };
+  });
+
+  const captureSpy = spyOn(iosHid, "captureScreenshot").mockImplementation(async () => {
+    coreDeviceCaptureCalls++;
+    return pngBytes;
+  });
+  const displaySpy = spyOn(iosHid, "getDisplayInfo").mockImplementation(async () => ({
+    nativeWidth: 828,
+    nativeHeight: 1792,
+    width: 414,
+    height: 896,
+    pointScale: 2,
+    screenOn: true,
+  }));
+  const connectSpy = spyOn(iosHid, "connect").mockImplementation(async () => ({
+    endpoint: { host: "fd00::1", rsdPort: 58783, indigoPort: 49152 },
+    isOpen: true,
+    sendDigitizer() {},
+    sendButton() {},
+    async tap(_x, _y, holdMs) {
+      tapHolds.push(holdMs);
+    },
+    async drag() {},
+    async pressButton() {},
+    async pressHome() {},
+    async pressAppSwitcher() {},
+    async pressVolumeUp() {},
+    async pressVolumeDown() {},
+    async pressLock() {},
+    async flushAndClose() {},
+    close() {},
+  }));
+
+  try {
+    process.env.AGENT_PHONE_IOS_HID = "1";
+    process.env.AGENT_PHONE_IOS_TAP_MS = "110";
+    process.env.AGENT_PHONE_USBMUX_SOCKET = sockPath;
+    process.env.AGENT_PHONE_IOS_MJPEG = "0";
+
+    const p = new IPhone(udid, true);
+    try {
+      await p.drive("tap", ["200", "400"], undefined, beforeInput);
+      expect(tapHolds).toEqual([110]);
+
+      const pngPath = join(cache, "hybrid.png");
+      const result = (await p.drive("screenshot", [pngPath], undefined, beforeInput)) as {
+        path: string;
+        bytes: number;
+        points: { width: number; height: number };
+      };
+      expect(result).toEqual({
+        path: pngPath,
+        bytes: pngBytes.length,
+        points: { width: 414, height: 896 },
+      });
+      const written = await readFile(pngPath);
+      expect(Buffer.compare(written, pngBytes)).toBe(0);
+      expect(coreDeviceCaptureCalls).toBe(0);
+      expect(mockMux.wdaCalls.filter((call) => call.path === "/screenshot")).toHaveLength(1);
+    } finally {
+      await p.close();
+    }
+  } finally {
+    captureSpy.mockRestore();
+    displaySpy.mockRestore();
+    connectSpy.mockRestore();
+    await mockMux.stop();
   }
 });

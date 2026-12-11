@@ -4,7 +4,7 @@ import { mkdtemp, rm } from "node:fs/promises";
 import { hostname, tmpdir, userInfo } from "node:os";
 import { join } from "node:path";
 import { RedisClient } from "bun";
-import { execute } from "../src/manager";
+import { compactUiElements, execute } from "../src/manager";
 
 import type { DeviceInfo, Selector } from "../src/types";
 
@@ -481,4 +481,189 @@ test("inventory persists platform, kind, and osVersion across iOS and legacy And
     events: { status: string; error?: string }[];
   };
   expect(history.events[0]).toMatchObject({ status: "error", error: "unsupported_ios_key" });
+});
+
+test("active owned commands auto-renew lease expiry while non-owners still fail", async () => {
+  await reserve();
+  const leaseKey = prefix + "lease:one";
+  const original = JSON.parse((await redis.get(leaseKey))!) as {
+    owner: string;
+    task: string;
+    since: number;
+    until: number;
+  };
+  const shortened = { ...original, until: original.since + 30 };
+  await redis.send("SET", [leaseKey, JSON.stringify(shortened), "EX", "30"]);
+
+  await run(["tap", "one", "--why=auto-renew", "--", "10", "20"]);
+
+  const renewed = JSON.parse((await redis.get(leaseKey))!) as {
+    owner: string;
+    task: string;
+    since: number;
+    until: number;
+  };
+  expect(renewed.owner).toBe(original.owner);
+  expect(renewed.task).toBe(original.task);
+  expect(renewed.since).toBe(original.since);
+  expect(renewed.until).toBeGreaterThan(shortened.until + 500);
+  const ttlRemaining = (await redis.send("TTL", [leaseKey])) as number;
+  expect(ttlRemaining).toBeGreaterThan(550);
+
+  process.env.AGENT_PHONE_OWNER = "bob";
+  await expect(run(["tap", "one", "--why=hijack", "--", "10", "20"])).rejects.toThrow(
+    "leased_by_another_owner",
+  );
+  const unchanged = JSON.parse((await redis.get(leaseKey))!) as { until: number };
+  expect(unchanged.until).toBe(renewed.until);
+});
+
+test("compactUiElements strips unnamed wrappers and deduplicates identical centers", () => {
+  const result = compactUiElements([
+    { text: "", desc: "", id: "", center: [207, 448], clickable: true, focused: false },
+    {
+      text: "Profiles",
+      desc: "",
+      id: "Profiles",
+      center: [129, 112],
+      clickable: true,
+      focused: false,
+    },
+    {
+      text: "Profiles",
+      desc: "",
+      id: "search-user-serp",
+      center: [129, 112],
+      clickable: true,
+      focused: false,
+    },
+    {
+      text: "",
+      desc: "",
+      id: "navigation-bar",
+      center: [207, 70],
+      clickable: false,
+      focused: false,
+    },
+  ]);
+  expect(result).toEqual([
+    {
+      text: "Profiles",
+      desc: "",
+      id: "search-user-serp",
+      center: [129, 112],
+      clickable: true,
+      focused: false,
+    },
+    {
+      text: "",
+      desc: "",
+      id: "navigation-bar",
+      center: [207, 70],
+      clickable: false,
+      focused: false,
+    },
+  ]);
+});
+
+test("snapshot --compact, --snapshot inline post-action UI, and batch reuse one Phone instance", async () => {
+  await reserve();
+  let phoneCreations = 0;
+  let phoneCloses = 0;
+  const noisyElements = [
+    { text: "", desc: "", id: "", center: [207, 448], clickable: true, focused: false },
+    {
+      text: "About",
+      desc: "",
+      id: "about_cell",
+      center: [207, 200],
+      clickable: true,
+      focused: false,
+    },
+    { text: "About", desc: "", id: "About", center: [207, 200], clickable: true, focused: false },
+  ];
+  const countingDevices = {
+    listDevices: devices.listDevices,
+    phone: (_serial: string) => {
+      phoneCreations++;
+      return {
+        drive: async (
+          command: string,
+          words: string[],
+          selector: Selector | undefined,
+          beforeInput: () => Promise<void>,
+        ) => {
+          actions.push({ command, words, selector });
+          await beforeInput();
+          if (command === "ui") return { elements: noisyElements };
+          return command === "tap" ? { tapped: words } : null;
+        },
+        close: async () => {
+          phoneCloses++;
+        },
+      };
+    },
+  };
+
+  const compact = await execute(["ui", "one", "--why=ui", "--compact"], undefined, countingDevices);
+  expect(compact).toEqual({
+    elements: [
+      {
+        text: "About",
+        desc: "",
+        id: "about_cell",
+        center: [207, 200],
+        clickable: true,
+        focused: false,
+      },
+    ],
+  });
+
+  const withSnap = await execute(
+    ["tap", "one", "--why=tap-and-see", "--snapshot", "--", "100", "200"],
+    undefined,
+    countingDevices,
+  );
+  expect(withSnap).toEqual({
+    action: "tap",
+    answer: { tapped: ["100", "200"] },
+    snapshot: {
+      elements: [
+        {
+          text: "About",
+          desc: "",
+          id: "about_cell",
+          center: [207, 200],
+          clickable: true,
+          focused: false,
+        },
+      ],
+    },
+  });
+
+  phoneCreations = 0;
+  phoneCloses = 0;
+  actions = [];
+  const batchResult = await execute(
+    ["batch", "one", "--why=multi", "--snapshot"],
+    JSON.stringify({
+      commands: [
+        ["tap", "--", "10", "20"],
+        ["sleep", "--", "5"],
+        ["tap", "--", "30", "40"],
+      ],
+    }),
+    countingDevices,
+  );
+  expect(phoneCreations).toBe(1);
+  expect(phoneCloses).toBe(1);
+  expect(actions.map((a) => a.command)).toEqual(["tap", "tap", "ui"]);
+  expect(batchResult).toMatchObject({
+    completed: 3,
+    results: [{ tapped: ["10", "20"] }, { ms: 5 }, { tapped: ["30", "40"] }],
+    lastResult: { tapped: ["30", "40"] },
+    snapshot: {
+      elements: [{ text: "About", id: "about_cell" }],
+    },
+  });
 });

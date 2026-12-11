@@ -2,7 +2,7 @@ import { AdbError } from "./adb";
 import { Android, listDevices as listAndroidDevices } from "./android";
 import * as appleDevices from "./apple-devices";
 import * as env from "./env";
-import { IPhone } from "./ios";
+import { IPhone, type IPhoneOptions } from "./ios";
 import type { DeviceInfo, DeviceTarget, Phone } from "./types";
 import * as usbmux from "./usbmux";
 
@@ -103,10 +103,10 @@ export async function listAllDevices(probe = true, targetSerial?: string): Promi
   return [...androidResult.value, ...appleResult.value.devices];
 }
 
-export function createPhone(serial: string): Phone {
+export function createPhone(serial: string, iosOptions?: IPhoneOptions): Phone {
   const target = parseDeviceTarget(serial);
   if (target.platform === "ios") {
-    return new IPhone(target.udid, target.kind === "usb");
+    return new IPhone(target.udid, target.kind === "usb", iosOptions);
   }
   return new Android(target.serial);
 }

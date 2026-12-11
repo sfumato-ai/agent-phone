@@ -1,4 +1,4 @@
-import { homedir } from "node:os";
+import { homedir, tmpdir } from "node:os";
 import { join } from "node:path";
 
 function boundedInt(name: string, fallback: number, min: number, max: number): number {
@@ -137,6 +137,25 @@ export function iosAutostartEnabled(): boolean {
 export function iosHidEnabled(): boolean {
   if (process.env.AGENT_PHONE_IOS_HID === "0") return false;
   return iosDirectEnabled();
+}
+
+export function iosTapMs(): number {
+  return boundedInt("AGENT_PHONE_IOS_TAP_MS", 80, 10, 1000);
+}
+
+export function daemonEnabled(): boolean {
+  return process.env.AGENT_PHONE_DAEMON !== "0";
+}
+
+export function daemonSocket(): string {
+  const custom = process.env.AGENT_PHONE_DAEMON_SOCKET?.trim();
+  if (custom) return custom;
+  const uid = typeof process.getuid === "function" ? String(process.getuid()) : "user";
+  return join(tmpdir(), `agent-phone-${uid}.sock`);
+}
+
+export function daemonIdleMs(): number {
+  return boundedInt("AGENT_PHONE_DAEMON_IDLE_MS", 120_000, 1_000, 3_600_000);
 }
 
 export function iosTunneldUrl(): string {

@@ -54,6 +54,8 @@ export type ActionFlags = {
   meta?: number;
   scan?: boolean;
   url?: string;
+  compact?: boolean;
+  snapshot?: boolean;
 };
 
 export interface Phone {

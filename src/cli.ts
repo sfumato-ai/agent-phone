@@ -3,9 +3,9 @@ import { parseArgs } from "node:util";
 import pkg from "../package.json";
 import * as adb from "./adb";
 import { resolveKey } from "./android";
+import { daemonStatus, daemonStop, executeWithDaemon } from "./daemon";
 import { isValidHttpUrl, parseDeviceTarget } from "./devices";
 import { validateIosRemotePath } from "./ios";
-import { execute } from "./manager";
 import { startWatchServer } from "./watch";
 
 const help = `Control an Android or iOS USB phone, emulator, or simulator.
@@ -16,31 +16,33 @@ agent-phone history SERIAL
 agent-phone watch [SERIAL] [--port 8039] [--host 127.0.0.1]
 agent-phone routine save NAME FILE.json | list | show NAME
 agent-phone routine run NAME SERIAL --why TASK
+agent-phone batch SERIAL --why TASK [FILE.json] [--snapshot]
+agent-phone daemon status | stop
 agent-phone --version
 
 Commands below take SERIAL and --why TASK.
   state                        active app, screen/lock and keyboard
-  snapshot                     visible UI elements
-  screenshot FILE.jpg          save the screen
+  snapshot [--compact]         visible UI elements (--compact strips unnamed wrappers)
+  screenshot FILE.jpg|FILE.png save the screen (.png writes lossless PNG directly)
   find LABEL | --id ID         show one matching element
   wait LABEL | --id ID         wait for a match (10 seconds)
-  open APP|URL [--fresh] [--url URL]  launch an app, stop first with --fresh, or open a URL
-  tap LABEL | --id ID | X Y           tap an element or a point
-  set-text TEXT [--id ID]             replace text in the selected or focused field
-  paste TEXT                          set the clipboard text on CoreDevice iOS
-  swipe X1 Y1 X2 Y2                   swipe between two points in 300 ms
-  key KEY [--meta N]                  send HOME, BACK, LOCK, UNLOCK, WAKEUP, SLEEP, VOLUME_UP, or 0-400
-  push LOCAL REMOTE [--scan]          push a file onto the phone, --scan updates Gallery or Photos
-  pull REMOTE LOCAL                   pull a file from the phone
+  open APP|URL [--fresh] [--url URL] [--snapshot]  launch an app, stop first with --fresh, or open a URL
+  tap LABEL | --id ID | X Y [--snapshot]           tap an element or a point
+  set-text TEXT [--id ID] [--snapshot]             replace text in the selected or focused field
+  paste TEXT [--snapshot]                          set the clipboard text on CoreDevice iOS
+  swipe X1 Y1 X2 Y2 [--snapshot]                   swipe between two points in 300 ms
+  key KEY [--meta N] [--snapshot]                  send HOME, BACK, LOCK, UNLOCK, WAKEUP, SLEEP, VOLUME_UP, or 0-400
+  push LOCAL REMOTE [--scan]                       push a file onto the phone, --scan updates Gallery or Photos
+  pull REMOTE LOCAL                                pull a file from the phone
 
 Use -- before positional text starting with a dash.`;
 
 class UsageError extends Error {}
 
 async function call(args: string[], input?: string): Promise<string> {
-  const value = await execute(args, input);
+  const value = await executeWithDaemon(args, input);
   const result = args[0] === "find" ? value : Object.assign({ ok: true }, value);
-  return JSON.stringify(result) + "\n";
+  return `${JSON.stringify(result)}\n`;
 }
 
 function parseSafe<T>(fn: () => T): T {
@@ -63,13 +65,16 @@ export function plan(argv: string[], routine?: string): string[] {
         fresh: { type: "boolean" },
         scan: { type: "boolean" },
         url: { type: "string" },
+        compact: { type: "boolean" },
+        snapshot: { type: "boolean" },
         local: { type: "boolean" }, // Accepted by existing USB and emulator scripts.
       },
     }),
   );
-  const { why: given, id, meta, fresh, scan, url } = parsed.values;
+  const { why: given, id, meta, fresh, scan, url, compact, snapshot } = parsed.values;
   const [command, serial, ...words] = parsed.positionals;
-  const noExtra = meta === undefined && !fresh && !scan && url === undefined;
+  const noExtra =
+    meta === undefined && !fresh && !scan && url === undefined && !compact && !snapshot;
   if (
     command === "devices" &&
     serial === undefined &&
@@ -100,7 +105,12 @@ export function plan(argv: string[], routine?: string): string[] {
     return ["lease", serial, `--task=${why}`];
   }
   if (!command) throw new UsageError(help);
-  const [action, ...options] = actionArgs(command, words, { id, meta, fresh, scan, url }, serial);
+  const [action, ...options] = actionArgs(
+    command,
+    words,
+    { id, meta, fresh, scan, url, compact, snapshot },
+    serial,
+  );
   return [action, serial, `--why=${why}`, ...options];
 }
 
@@ -139,39 +149,66 @@ function validateRemotePathFor(remotePath: string, serial?: string): void {
 function actionArgs(
   command: string,
   words: string[],
-  opts: { id?: string; meta?: string; fresh?: boolean; scan?: boolean; url?: string } = {},
+  opts: {
+    id?: string;
+    meta?: string;
+    fresh?: boolean;
+    scan?: boolean;
+    url?: string;
+    compact?: boolean;
+    snapshot?: boolean;
+  } = {},
   serial?: string,
 ): [string, ...string[]] {
-  const { id, meta, fresh, scan, url } = opts;
+  const { id, meta, fresh, scan, url, compact, snapshot } = opts;
   const first = words[0];
   const noId = id === undefined;
   const noMeta = meta === undefined;
-  const noExtra = noMeta && !fresh && !scan && url === undefined;
+  const noExtra = noMeta && !fresh && !scan && url === undefined && !compact && !snapshot;
+  const snapshotFlag = snapshot ? ["--snapshot"] : [];
 
   if (command === "swipe" || (command === "tap" && words.length === 2)) {
     const count = command === "swipe" ? 4 : 2;
     if (
       !noId ||
-      !noExtra ||
+      !noMeta ||
+      fresh ||
+      scan ||
+      url !== undefined ||
+      compact ||
       words.length !== count ||
       !words.every((value) => /^\d+$/.test(value) && Number(value) <= 10000)
     )
       throw new UsageError(`Give ${count} coordinates, each an integer from 0 to 10000.`);
-    return [command, "--", ...words];
+    return [command, ...snapshotFlag, "--", ...words];
   }
 
   switch (command) {
     case "state":
-    case "snapshot":
-      if (words.length === 0 && noId && noExtra) return [command === "snapshot" ? "ui" : "state"];
+      if (words.length === 0 && noId && noExtra) return ["state"];
       break;
+    case "snapshot":
+      if (words.length === 0 && noId && noMeta && !fresh && !scan && url === undefined && !snapshot)
+        return compact ? ["ui", "--compact"] : ["ui"];
+      break;
+    case "sleep":
+      if (
+        words.length === 1 &&
+        first &&
+        noId &&
+        noExtra &&
+        /^\d+$/.test(first) &&
+        Number(first) <= 30_000
+      )
+        return ["sleep", "--", first];
+      throw new UsageError("Give sleep duration in milliseconds from 0 to 30000.");
     case "open": {
-      if (!noId || !noMeta || scan || words.length !== 1 || !first) break;
+      if (!noId || !noMeta || scan || compact || words.length !== 1 || !first) break;
       if (/^https?:\/\//i.test(first)) {
         if (url !== undefined || !isValidHttpUrl(first)) {
           throw new UsageError("Invalid URL.");
         }
-        return fresh ? [command, "--fresh", "--", first] : [command, "--", first];
+        return [command, ...(fresh ? ["--fresh"] : []), ...snapshotFlag, "--", first];
       }
       if (!/^[A-Za-z][\w-]*(\.[\w-]+)+$/.test(first)) {
         throw new UsageError("Invalid app identifier.");
@@ -183,19 +220,20 @@ function actionArgs(
         command,
         ...(fresh ? ["--fresh"] : []),
         ...(url !== undefined ? ["--url", url] : []),
+        ...snapshotFlag,
         "--",
         first,
       ];
     }
     case "key":
       if (!first || !isValidKey(first)) throw new UsageError("Invalid key.");
-      if (words.length === 1 && noId && !fresh && !scan && url === undefined) {
+      if (words.length === 1 && noId && !fresh && !scan && url === undefined && !compact) {
         if (!noMeta) {
           if (!/^\d+$/.test(meta) || Number(meta) > 0x7fffffff)
             throw new UsageError("Invalid --meta modifier mask.");
-          return [command, "--meta", meta, "--", first];
+          return [command, "--meta", meta, ...snapshotFlag, "--", first];
         }
-        return [command, "--", first];
+        return [command, ...snapshotFlag, "--", first];
       }
       break;
     case "screenshot":
@@ -209,7 +247,9 @@ function actionArgs(
         noId &&
         noMeta &&
         !fresh &&
-        url === undefined
+        url === undefined &&
+        !compact &&
+        !snapshot
       ) {
         validateRemotePathFor(words[1], serial);
         return scan ? [command, "--scan", "--", first, words[1]] : [command, "--", first, words[1]];
@@ -224,27 +264,77 @@ function actionArgs(
     case "tap":
     case "find":
     case "wait": {
-      if (!noExtra) break;
+      if (!noMeta || fresh || scan || url !== undefined || compact) break;
+      if (command === "find" && snapshot) break;
       const selector =
         id && !words.length ? { id } : noId && words.length === 1 && first ? { text: first } : null;
       if (!selector) break;
-      if (command === "wait") return ["wait", "--until", JSON.stringify({ see: selector })];
-      return [command, "--on", JSON.stringify(selector)];
+      if (command === "wait")
+        return ["wait", "--until", JSON.stringify({ see: selector }), ...snapshotFlag];
+      return [command, "--on", JSON.stringify(selector), ...snapshotFlag];
     }
     case "set-text":
-      if (!noExtra || words.length !== 1 || first === undefined || id === "") break;
+      if (
+        !noMeta ||
+        fresh ||
+        scan ||
+        url !== undefined ||
+        compact ||
+        words.length !== 1 ||
+        first === undefined ||
+        id === ""
+      )
+        break;
       if (id !== undefined) {
         const on = JSON.stringify({ id });
-        return ["set-text", "--on", on, "--", first];
+        return ["set-text", "--on", on, ...snapshotFlag, "--", first];
       }
-      return ["set-text", "--", first];
+      return ["set-text", ...snapshotFlag, "--", first];
     case "paste":
-      if (noId && noExtra && words.length === 1 && first !== undefined) {
-        return ["paste", "--", first];
+      if (
+        noId &&
+        noMeta &&
+        !fresh &&
+        !scan &&
+        url === undefined &&
+        !compact &&
+        words.length === 1 &&
+        first !== undefined
+      ) {
+        return ["paste", ...snapshotFlag, "--", first];
       }
       break;
   }
   throw new UsageError(help);
+}
+
+export function compileSteps(steps: unknown, serial?: string): string[][] {
+  if (!Array.isArray(steps) || !steps.length || steps.length > 100) {
+    throw new UsageError("Steps must be a JSON array of 1 to 100 steps.");
+  }
+  return steps.map((step, index) => {
+    try {
+      if (!Array.isArray(step) || !step.every((v) => typeof v === "string") || !step[0]) {
+        throw new Error("Expected a command and string arguments.");
+      }
+      if (step[0] === "screenshot" || step[0] === "push" || step[0] === "pull")
+        throw new Error(`Use ${step[0]} directly to choose a local file.`);
+      const { values, positionals } = parseArgs({
+        args: step.slice(1),
+        allowPositionals: true,
+        options: {
+          id: { type: "string" },
+          meta: { type: "string" },
+          fresh: { type: "boolean" },
+          url: { type: "string" },
+          compact: { type: "boolean" },
+        },
+      });
+      return actionArgs(step[0], positionals, values, serial);
+    } catch (error) {
+      throw new UsageError(`Step ${index + 1}: ${error instanceof Error ? error.message : error}`);
+    }
+  });
 }
 
 async function runWatch(argv: string[]): Promise<void> {
@@ -293,6 +383,48 @@ async function run(argv: string[]): Promise<string> {
     await runWatch(argv.slice(1));
     return "";
   }
+  if (argv[0] === "daemon") {
+    if (argv.length === 2 && argv[1] === "status") {
+      return `${JSON.stringify(Object.assign({ ok: true }, await daemonStatus()))}\n`;
+    }
+    if (argv.length === 2 && argv[1] === "stop") {
+      return `${JSON.stringify(Object.assign({ ok: true }, await daemonStop()))}\n`;
+    }
+    throw new UsageError(help);
+  }
+  if (argv[0] === "batch") {
+    const parsed = parseSafe(() =>
+      parseArgs({
+        args: argv.slice(1),
+        allowPositionals: true,
+        options: {
+          why: { type: "string" },
+          snapshot: { type: "boolean" },
+          local: { type: "boolean" },
+        },
+      }),
+    );
+    const [serial, filePath, ...extra] = parsed.positionals;
+    if (!serial || !/^[\w.:-]{1,64}$/.test(serial) || serial.startsWith("-") || extra.length) {
+      throw new UsageError(help);
+    }
+    const why = parsed.values.why?.trim();
+    if (!why || why.length > 200) throw new UsageError("Give --why with 1 to 200 characters.");
+    let steps: unknown;
+    try {
+      steps = filePath ? await Bun.file(filePath).json() : JSON.parse(await Bun.stdin.text());
+    } catch {
+      throw new UsageError("Batch steps must be valid JSON.");
+    }
+    const commands = compileSteps(steps, serial);
+    const args = [
+      "batch",
+      serial,
+      `--why=${why}`,
+      ...(parsed.values.snapshot ? ["--snapshot"] : []),
+    ];
+    return call(args, JSON.stringify({ steps, commands }));
+  }
   if (argv[0] !== "routine") return call(plan(argv));
   const [, verb, name, ...rest] = argv;
   if (verb === "list" && name === undefined) return call(["routine-list"]);
@@ -305,31 +437,7 @@ async function run(argv: string[]): Promise<string> {
   if (verb === "run") return call(plan(["run", ...rest], name));
   if (verb !== "save" || rest.length !== 1) throw new UsageError(help);
   const steps: unknown = await Bun.file(rest[0]!).json();
-  if (!Array.isArray(steps) || !steps.length || steps.length > 100) {
-    throw new UsageError("A routine is a JSON array of 1 to 100 steps.");
-  }
-  const commands = steps.map((step, index) => {
-    try {
-      if (!Array.isArray(step) || !step.every((v) => typeof v === "string") || !step[0]) {
-        throw new Error("Expected a command and string arguments.");
-      }
-      if (step[0] === "screenshot" || step[0] === "push" || step[0] === "pull")
-        throw new Error(`Use ${step[0]} directly to choose a local file.`);
-      const { values, positionals } = parseArgs({
-        args: step.slice(1),
-        allowPositionals: true,
-        options: {
-          id: { type: "string" },
-          meta: { type: "string" },
-          fresh: { type: "boolean" },
-          url: { type: "string" },
-        },
-      });
-      return actionArgs(step[0], positionals, values);
-    } catch (error) {
-      throw new UsageError(`Step ${index + 1}: ${error instanceof Error ? error.message : error}`);
-    }
-  });
+  const commands = compileSteps(steps);
   return call(["routine-save", name], JSON.stringify({ steps, commands }));
 }
 
