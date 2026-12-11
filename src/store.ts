@@ -26,18 +26,26 @@ type Update<T> = { command?: [string, ...string[]]; result: T };
 const ttl = 600;
 const seconds = () => Date.now() / 1000;
 
+export type StoreOptions = {
+  ownerLabel?: string;
+  redisUrl?: string;
+  localLeaseDir?: string;
+};
+
 export class Store {
   readonly user = userInfo().username;
   readonly owner: string;
   readonly prefix = `agent-phone:${hostname()}:`;
   private readonly url: string;
+  private readonly leaseDir: string;
   private readonly db: RedisClient;
   private ready?: Promise<void>;
 
-  constructor() {
-    const label = env.ownerLabel();
+  constructor(options: StoreOptions = {}) {
+    const label = options.ownerLabel ?? env.ownerLabel();
     this.owner = label ? `${this.user}/${label}` : this.user;
-    this.url = env.redisUrl();
+    this.url = (options.redisUrl ?? env.redisUrl()).replace(/^unix:/, "redis+unix:");
+    this.leaseDir = options.localLeaseDir ?? env.localLeaseDir();
     this.db = this.client();
   }
 
@@ -173,7 +181,7 @@ export class Store {
   }
 
   async migrateFileLease(serial: string, locked = false): Promise<void> {
-    const root = env.localLeaseDir();
+    const root = this.leaseDir;
     const path = join(root, createHash("sha256").update(serial).digest("hex"));
     if (!locked) {
       if (!(await Bun.file(path).exists())) return;

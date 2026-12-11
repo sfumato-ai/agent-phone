@@ -1,13 +1,36 @@
 import { createPhone, listAllDevices } from "./devices";
-import { Store } from "./store";
-import type { ActionFlags, DeviceInfo, Phone, Selector } from "./types";
+import { Store, type StoreOptions } from "./store";
+import type { ActionFlags, DeviceInfo, Phone, Selector, UiControl } from "./types";
 
-interface Devices {
+export interface Devices {
   listDevices(probe?: boolean, serial?: string): Promise<DeviceInfo[]>;
   phone(serial: string): Phone;
 }
 
 const local: Devices = { listDevices: listAllDevices, phone: createPhone };
+
+function hasDistinctId(control: UiControl): boolean {
+  return Boolean(control.id) && control.id !== control.text && control.id !== control.desc;
+}
+
+export function compactUiElements(elements: UiControl[]): UiControl[] {
+  const deduped = new Map<string, UiControl>();
+  for (const element of elements) {
+    if (!element.text && !element.desc && !element.id) continue;
+    const key = `${element.text}\0${element.desc}\0${element.center[0]},${element.center[1]}`;
+    const existing = deduped.get(key);
+    if (!existing) {
+      deduped.set(key, element);
+      continue;
+    }
+    const preferNew =
+      (!hasDistinctId(existing) && hasDistinctId(element)) ||
+      (!existing.id && Boolean(element.id)) ||
+      (!existing.clickable && element.clickable);
+    if (preferNew) deduped.set(key, element);
+  }
+  return [...deduped.values()];
+}
 
 function actionOptions(options: string[]) {
   const split = options.indexOf("--");
@@ -23,8 +46,54 @@ function actionOptions(options: string[]) {
     else if (flag === "--scan") flags.scan = true;
     else if (flag === "--meta") flags.meta = Number(rawFlags[++i]);
     else if (flag === "--url") flags.url = rawFlags[++i];
+    else if (flag === "--compact") flags.compact = true;
+    else if (flag === "--snapshot") flags.snapshot = true;
   }
   return { words, selector, flags };
+}
+
+async function runSteps(
+  store: Store,
+  serial: string,
+  auditAction: "routine-run" | "batch",
+  commands: string[][],
+  why: string,
+  extend: () => Promise<void>,
+  drive: (command: string, flags: string[], details: Record<string, unknown>) => Promise<unknown>,
+  extraDetails: Record<string, unknown>,
+  collectResults: boolean,
+) {
+  const runId = crypto.randomUUID().replaceAll("-", "");
+  return await store.audit(
+    serial,
+    auditAction,
+    why,
+    async () => {
+      await store.renew(serial);
+      let completed = 0;
+      let lastResult: unknown;
+      const results: unknown[] = [];
+      for (const [action, ...flags] of commands) {
+        const step = completed + 1;
+        try {
+          await extend();
+          lastResult = await drive(action!, flags, { ...extraDetails, runId, step });
+          if (collectResults) results.push(lastResult);
+          completed++;
+        } catch (error) {
+          throw Object.assign(new Error(error instanceof Error ? error.message : String(error)), {
+            runId,
+            failedStep: step,
+            completed,
+          });
+        }
+      }
+      return collectResults
+        ? { runId, ...extraDetails, completed, results, lastResult }
+        : { runId, ...extraDetails, completed, lastResult };
+    },
+    { runId, ...extraDetails },
+  );
 }
 
 async function runRoutine(
@@ -36,33 +105,16 @@ async function runRoutine(
   drive: (command: string, flags: string[], details: Record<string, unknown>) => Promise<unknown>,
 ) {
   const routine = await store.routine(name);
-  const runId = crypto.randomUUID().replaceAll("-", "");
-  return await store.audit(
+  return await runSteps(
+    store,
     serial,
     "routine-run",
+    routine.commands,
     why,
-    async () => {
-      await store.requireOwner(serial);
-      let completed = 0;
-      let lastResult: unknown;
-      for (const [action, ...flags] of routine.commands) {
-        const step = completed + 1;
-        try {
-          await extend();
-          await store.renew(serial);
-          lastResult = await drive(action!, flags, { runId, routine: name, step });
-          completed++;
-        } catch (error) {
-          throw Object.assign(new Error(error instanceof Error ? error.message : String(error)), {
-            runId,
-            failedStep: step,
-            completed,
-          });
-        }
-      }
-      return { runId, routine: name, completed, lastResult };
-    },
-    { runId, routine: name },
+    extend,
+    drive,
+    { routine: name },
+    false,
   );
 }
 
@@ -70,9 +122,10 @@ export async function execute(
   args: string[],
   input?: string,
   devices: Devices = local,
+  storeOptions?: StoreOptions,
 ): Promise<unknown> {
   const [command, serial = "", reason = "", ...options] = args;
-  const store = new Store();
+  const store = new Store(storeOptions);
   try {
     switch (command) {
       case "history":
@@ -113,9 +166,15 @@ export async function execute(
         await extend();
         await store.requireOwner(serial);
       };
+      const compactSnapshot = async () => {
+        const raw = (await phone.drive("ui", [], undefined, beforeInput, {})) as {
+          elements?: UiControl[];
+        };
+        return { elements: compactUiElements(Array.isArray(raw?.elements) ? raw.elements : []) };
+      };
       const drive = (action: string, flags: string[], details: Record<string, unknown> = {}) => {
         const { selector, words, flags: parsedFlags } = actionOptions(flags);
-        if (["open", "key", "swipe"].includes(action) || (action === "tap" && !selector))
+        if (["open", "key", "swipe", "sleep"].includes(action) || (action === "tap" && !selector))
           details.arguments = words;
         if (action === "push" && words[1]) details.remotePath = words[1];
         if (action === "pull" && words[0]) details.remotePath = words[0];
@@ -125,9 +184,24 @@ export async function execute(
           action === "ui" ? "snapshot" : action,
           why,
           async () => {
-            await store.requireOwner(serial);
+            await store.renew(serial);
+            if (action === "sleep") {
+              const ms = Number(words[0]);
+              if (!Number.isInteger(ms) || ms < 0 || ms > 30_000) {
+                throw new Error("invalid_sleep");
+              }
+              if (ms > 0) await Bun.sleep(ms);
+              return { ms };
+            }
             await checkReady();
-            return phone.drive(action, words, selector, beforeInput, parsedFlags);
+            const result = await phone.drive(action, words, selector, beforeInput, parsedFlags);
+            if (action === "ui" && parsedFlags.compact && result && typeof result === "object") {
+              const elements = (result as { elements?: UiControl[] }).elements;
+              if (Array.isArray(elements)) {
+                return { elements: compactUiElements(elements) };
+              }
+            }
+            return result;
           },
           details,
         );
@@ -138,10 +212,35 @@ export async function execute(
           const name = actionOptions(options).words[0] ?? "";
           return await runRoutine(store, serial, name, why, extend, drive);
         }
+        if (command === "batch") {
+          const { flags: batchFlags } = actionOptions(options);
+          const parsed = JSON.parse(input ?? "{}") as { commands?: string[][] };
+          if (!Array.isArray(parsed.commands) || !parsed.commands.length) {
+            throw new Error("invalid_batch");
+          }
+          const outcome = await runSteps(
+            store,
+            serial,
+            "batch",
+            parsed.commands,
+            why,
+            extend,
+            drive,
+            {},
+            true,
+          );
+          if (batchFlags.snapshot) {
+            return { ...outcome, snapshot: await compactSnapshot() };
+          }
+          return outcome;
+        }
+        const { flags: topFlags } = actionOptions(options);
         const answer = await drive(command ?? "", options);
-        return ["ui", "find", "screenshot", "push", "pull"].includes(command ?? "")
-          ? answer
-          : { action: command, answer };
+        if (["ui", "find", "screenshot", "push", "pull"].includes(command ?? "")) return answer;
+        if (topFlags.snapshot) {
+          return { action: command, answer, snapshot: await compactSnapshot() };
+        }
+        return { action: command, answer };
       } finally {
         await phone.close();
       }

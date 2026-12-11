@@ -633,14 +633,18 @@ async function convertPngToJpeg(sourcePng: string, targetJpeg: string): Promise<
   throw new Error("Could not convert PNG screenshot to JPEG (install ffmpeg or ImageMagick).");
 }
 
-async function saveJpeg(file: string, input: string | Uint8Array) {
+async function saveScreenshot(file: string, input: string | Uint8Array) {
   let bytes: Uint8Array = typeof input === "string" ? Buffer.from(input, "base64") : input;
   const path = resolve(file);
+  const isPng = hasBytesAt(bytes, 0, PNG_SIGNATURE);
+  if (isPng && path.toLowerCase().endsWith(".png")) {
+    await writeAtomic(path, bytes);
+    return { path, bytes: bytes.length };
+  }
   const folder = await mkdtemp(join(dirname(path), ".agent-phone-shot-"));
   try {
     const image = join(folder, "shot.jpg");
-    if (hasBytesAt(bytes, 0, PNG_SIGNATURE)) {
-      // [NOTE] CoreDevice ScreenCaptureService returns PNG and CoreSimulator can also fall back to PNG.
+    if (isPng) {
       const png = join(folder, "source.png");
       await writeFile(png, bytes);
       await convertPngToJpeg(png, image);
@@ -730,6 +734,11 @@ export async function openMjpegSocket(
   throw lastError instanceof Error ? lastError : new Error("mjpeg_connect_failed");
 }
 
+export type IPhoneOptions = {
+  hidEnabled?: boolean;
+  tapMs?: number;
+};
+
 export class IPhone implements Phone {
   private session?: Promise<IosSession>;
   private appiumSession?: Promise<AppiumSession>;
@@ -739,10 +748,15 @@ export class IPhone implements Phone {
   constructor(
     private readonly udid: string,
     private readonly physical: boolean,
+    private readonly options?: IPhoneOptions,
   ) {}
 
   private hidEnabled(): boolean {
-    return this.physical && env.iosHidEnabled();
+    return this.physical && (this.options?.hidEnabled ?? env.iosHidEnabled());
+  }
+
+  private tapHoldMs(): number {
+    return this.options?.tapMs ?? env.iosTapMs();
   }
 
   private async ensureHidClient(): Promise<IosHidClient> {
@@ -867,7 +881,7 @@ export class IPhone implements Phone {
     if (!client) return false;
     if (beforeInput) await beforeInput();
     try {
-      await client.tap(x / points.width, y / points.height, 50);
+      await client.tap(x / points.width, y / points.height, this.tapHoldMs());
       return true;
     } catch {
       this.dropHidClient(client);
@@ -1152,6 +1166,40 @@ export class IPhone implements Phone {
     });
   }
 
+  private async captureDirectScreenshot(session: DirectSession, file: string) {
+    let rawBytes: Uint8Array | undefined = file.toLowerCase().endsWith(".png")
+      ? undefined
+      : await this.grabDirectScreenshotMjpeg();
+    if (!rawBytes) {
+      const encoded = (await session.client.request<string>("GET", "/screenshot")).value;
+      rawBytes = Buffer.from(encoded, "base64");
+    }
+    const dimensions = readImageDimensions(rawBytes);
+    const cached = dimensions
+      ? await readScreenCache(this.udid, session.sessionId, dimensions.width, dimensions.height)
+      : undefined;
+    const points =
+      cached ??
+      (
+        await session.client.request<{ width: number; height: number }>(
+          "GET",
+          `${session.prefix}/window/size`,
+        )
+      ).value;
+    const image = await saveScreenshot(file, rawBytes);
+    this.screenPoints = { width: points.width, height: points.height };
+    if (!cached && dimensions) {
+      await writeScreenCache(this.udid, {
+        sessionId: session.sessionId,
+        width: points.width,
+        height: points.height,
+        pixelWidth: dimensions.width,
+        pixelHeight: dimensions.height,
+      });
+    }
+    return { ...image, points: { width: points.width, height: points.height } };
+  }
+
   private async grabDirectScreenshotMjpeg(): Promise<Uint8Array | undefined> {
     if (!env.iosMjpegEnabled()) return undefined;
     try {
@@ -1297,7 +1345,12 @@ export class IPhone implements Phone {
     if (command === "screenshot") {
       const file = words[0];
       if (!file) throw new Error("invalid_remote_path");
+      let directSession: DirectSession | undefined;
       if (this.hidEnabled()) {
+        directSession = await this.tryDirectSession();
+        if (directSession) {
+          return this.captureDirectScreenshot(directSession, file);
+        }
         try {
           const [pngBytes, cachedPoints] = await Promise.all([
             iosHid.captureScreenshot(this.udid),
@@ -1314,7 +1367,7 @@ export class IPhone implements Phone {
             const display = await iosHid.getDisplayInfo(this.udid);
             points = { width: display.width, height: display.height };
           }
-          const image = await saveJpeg(file, pngBytes);
+          const image = await saveScreenshot(file, pngBytes);
           this.screenPoints = points;
           if (dimensions) {
             await writeScreenCache(this.udid, {
@@ -1328,37 +1381,9 @@ export class IPhone implements Phone {
           return { ...image, points };
         } catch {}
       }
-      const session = await this.ensureSession();
+      const session = directSession ?? (await this.ensureSession());
       if (session.kind === "direct") {
-        let rawBytes: Uint8Array | undefined = await this.grabDirectScreenshotMjpeg();
-        if (!rawBytes) {
-          const encoded = (await session.client.request<string>("GET", "/screenshot")).value;
-          rawBytes = Buffer.from(encoded, "base64");
-        }
-        const dimensions = readImageDimensions(rawBytes);
-        const cached = dimensions
-          ? await readScreenCache(this.udid, session.sessionId, dimensions.width, dimensions.height)
-          : undefined;
-        const points =
-          cached ??
-          (
-            await session.client.request<{ width: number; height: number }>(
-              "GET",
-              `${session.prefix}/window/size`,
-            )
-          ).value;
-        const image = await saveJpeg(file, rawBytes);
-        this.screenPoints = { width: points.width, height: points.height };
-        if (!cached && dimensions) {
-          await writeScreenCache(this.udid, {
-            sessionId: session.sessionId,
-            width: points.width,
-            height: points.height,
-            pixelWidth: dimensions.width,
-            pixelHeight: dimensions.height,
-          });
-        }
-        return { ...image, points: { width: points.width, height: points.height } };
+        return this.captureDirectScreenshot(session, file);
       }
       const { width, height } = await request<{ width: number; height: number }>(
         `${session.endpoint}/window/rect`,
@@ -1366,7 +1391,7 @@ export class IPhone implements Phone {
       );
       this.screenPoints = { width, height };
       const encoded = await request<string>(`${session.endpoint}/screenshot`, "GET");
-      const image = await saveJpeg(file, encoded);
+      const image = await saveScreenshot(file, encoded);
       return { ...image, points: { width, height } };
     }
     if (command === "wait") {
@@ -1586,7 +1611,7 @@ export class IPhone implements Phone {
                   { steps: 12, durationMs: 250 },
                 );
               } else {
-                await client.tap(startX / points.width, startY / points.height, 50);
+                await client.tap(startX / points.width, startY / points.height, this.tapHoldMs());
               }
               return null;
             } catch {
